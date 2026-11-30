@@ -3163,6 +3163,112 @@ class CrossMidnightStaffAvailabilityTests(TestCase):
             str(res_appt_vs_sess.data.get("detail", "")),
         )
 
+    def test_single_and_multi_staff_filtering_on_sessions_appointments_and_events(self):
+        from datetime import timezone as dt_timezone
+        from apps.scheduling.models import Event
+
+        trainer3 = User.objects.create_user(
+            email="trainer3@bostongym.com", password="password123", role=UserRole.TRAINER, tenant=self.tenant
+        )
+        target_date = (timezone.now() + timedelta(days=6)).date()
+        template = ClassTemplate.objects.create(
+            tenant=self.tenant,
+            location=self.loc_boston,
+            name="Core Blast",
+            duration_min=60,
+            default_capacity=15,
+        )
+
+        s1_start = timezone.make_aware(datetime.combine(target_date, time(9, 0)), dt_timezone.utc)
+        s2_start = timezone.make_aware(datetime.combine(target_date, time(11, 0)), dt_timezone.utc)
+        s3_start = timezone.make_aware(datetime.combine(target_date, time(13, 0)), dt_timezone.utc)
+
+        s1 = ClassSession.objects.create(
+            tenant=self.tenant, template=template, staff=self.trainer1,
+            start_at=s1_start, end_at=s1_start + timedelta(hours=1), capacity=15, status='scheduled'
+        )
+        s2 = ClassSession.objects.create(
+            tenant=self.tenant, template=template, staff=self.trainer2,
+            start_at=s2_start, end_at=s2_start + timedelta(hours=1), capacity=15, status='scheduled'
+        )
+        s3 = ClassSession.objects.create(
+            tenant=self.tenant, template=template, staff=trainer3,
+            start_at=s3_start, end_at=s3_start + timedelta(hours=1), capacity=15, status='scheduled'
+        )
+
+        a1 = Appointment.objects.create(
+            tenant=self.tenant, client=self.client1, provider=self.trainer1, location=self.loc_boston,
+            start_at=s1_start + timedelta(hours=5), end_at=s1_start + timedelta(hours=6), status='scheduled'
+        )
+        a2 = Appointment.objects.create(
+            tenant=self.tenant, client=self.client1, provider=self.trainer2, location=self.loc_boston,
+            start_at=s2_start + timedelta(hours=5), end_at=s2_start + timedelta(hours=6), status='scheduled'
+        )
+        a3 = Appointment.objects.create(
+            tenant=self.tenant, client=self.client1, provider=trainer3, location=self.loc_boston,
+            start_at=s3_start + timedelta(hours=5), end_at=s3_start + timedelta(hours=6), status='scheduled'
+        )
+
+        e1 = Event.objects.create(
+            tenant=self.tenant, location=self.loc_boston, title="Event T1",
+            primary_instructor=self.trainer1, start_at=s1_start, end_at=s1_start + timedelta(hours=2),
+            capacity=20, status='published'
+        )
+        e2 = Event.objects.create(
+            tenant=self.tenant, location=self.loc_boston, title="Event T2",
+            primary_instructor=self.trainer2, start_at=s2_start, end_at=s2_start + timedelta(hours=2),
+            capacity=20, status='published'
+        )
+        e3 = Event.objects.create(
+            tenant=self.tenant, location=self.loc_boston, title="Event T3",
+            primary_instructor=trainer3, start_at=s3_start, end_at=s3_start + timedelta(hours=2),
+            capacity=20, status='published'
+        )
+
+        res_sess_single = self.client.get(
+            f'/api/v1/scheduling/sessions/?staff={self.trainer1.id}&date={target_date}',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_sess_single.status_code, 200)
+        sess_single_ids = [x['id'] for x in res_sess_single.data.get('results', res_sess_single.data)]
+        self.assertEqual(sess_single_ids, [str(s1.id)])
+
+        res_sess_multi = self.client.get(
+            f'/api/v1/scheduling/sessions/?staff_ids={self.trainer1.id},{self.trainer2.id}&date={target_date}&pagination=false',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_sess_multi.status_code, 200)
+        sess_multi_ids = {x['id'] for x in res_sess_multi.data}
+        self.assertEqual(sess_multi_ids, {str(s1.id), str(s2.id)})
+        self.assertNotIn(str(s3.id), sess_multi_ids)
+
+        res_appt_single = self.client.get(
+            f'/api/v1/scheduling/appointments/?staff={self.trainer1.id}&date={target_date}',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_appt_single.status_code, 200)
+        appt_single_ids = [x['id'] for x in (res_appt_single.data.get('results', res_appt_single.data) if isinstance(res_appt_single.data, dict) else res_appt_single.data)]
+        self.assertEqual(appt_single_ids, [str(a1.id)])
+
+        res_appt_multi = self.client.get(
+            f'/api/v1/scheduling/appointments/?staff={self.trainer1.id},{self.trainer2.id}&date={target_date}',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_appt_multi.status_code, 200)
+        appt_multi_ids = {x['id'] for x in (res_appt_multi.data.get('results', res_appt_multi.data) if isinstance(res_appt_multi.data, dict) else res_appt_multi.data)}
+        self.assertEqual(appt_multi_ids, {str(a1.id), str(a2.id)})
+        self.assertNotIn(str(a3.id), appt_multi_ids)
+
+        res_event_multi = self.client.get(
+            f'/api/v1/scheduling/workshops/?staff_ids={self.trainer1.id},{self.trainer2.id}&date={target_date}',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_event_multi.status_code, 200)
+        event_multi_ids = {x['id'] for x in res_event_multi.data.get('results', res_event_multi.data)}
+        self.assertEqual(event_multi_ids, {str(e1.id), str(e2.id)})
+        self.assertNotIn(str(e3.id), event_multi_ids)
+
+
 
 
 

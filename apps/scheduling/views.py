@@ -52,6 +52,67 @@ from apps.users.permission_service import PermissionService
 
 logger = logging.getLogger(__name__)
 
+_STAFF_FILTER_KEYS = (
+    'staff', 'staff_id', 'staff_ids', 'staff[]', 'staff_id[]', 'staff_ids[]',
+    'trainer', 'trainer_id', 'trainer_ids', 'trainer[]', 'trainer_id[]', 'trainer_ids[]',
+    'provider', 'provider_id', 'provider_ids', 'provider[]', 'provider_id[]', 'provider_ids[]',
+    'instructor', 'instructor_id', 'instructor_ids', 'instructor[]', 'instructor_id[]', 'instructor_ids[]',
+)
+
+
+def _extract_uuid_list(params, keys=_STAFF_FILTER_KEYS):
+    import uuid as uuid_cls
+    raw_values = []
+    for key in keys:
+        if hasattr(params, 'getlist'):
+            vals = params.getlist(key)
+            if vals:
+                raw_values.extend(vals)
+        elif key in params and params[key] is not None:
+            raw_values.append(params[key])
+
+    valid_ids = []
+    seen = set()
+    for val in raw_values:
+        for part in str(val).replace('[', '').replace(']', '').replace('"', '').replace("'", '').split(','):
+            token = part.strip()
+            if not token or token in seen:
+                continue
+            try:
+                uuid_cls.UUID(token)
+                seen.add(token)
+                valid_ids.append(token)
+            except (ValueError, AttributeError):
+                continue
+    return valid_ids
+
+
+def _apply_date_range_filter(qs, params, field_name='start_at'):
+    single_date = params.get('date')
+    if single_date:
+        d = parse_date(str(single_date)) or str(single_date)[:10]
+        return qs.filter(**{f'{field_name}__date': d})
+
+    date_from = params.get('date_from') or params.get('start_date')
+    date_to = params.get('date_to') or params.get('end_date')
+
+    if date_from:
+        df_str = str(date_from).strip()
+        if len(df_str) == 10 and parse_date(df_str):
+            qs = qs.filter(**{f'{field_name}__date__gte': parse_date(df_str)})
+        else:
+            qs = qs.filter(**{f'{field_name}__gte': parse_datetime(df_str) or df_str})
+
+    if date_to:
+        dt_str = str(date_to).strip()
+        if len(dt_str) == 10 and parse_date(dt_str):
+            qs = qs.filter(**{f'{field_name}__date__lte': parse_date(dt_str)})
+        else:
+            qs = qs.filter(**{f'{field_name}__lte': parse_datetime(dt_str) or dt_str})
+
+    return qs
+
+
 class StandardResultsSetPagination(PageNumberPagination):
     page_size = 20
     page_size_query_param = 'page_size'
@@ -715,36 +776,13 @@ class ClassSessionViewSet(viewsets.ModelViewSet):
                 qs = qs.filter(template__location_id__in=manager_loc_ids).distinct()
             
         params = self.request.query_params
-        
-        # 1. Location filter
+
         location = params.get('location') or params.get('locationId') or params.get('location_id')
         if location:
             qs = qs.filter(template__location_id=location)
-            
-        # 2. Date filters (handling single date, date range, or timestamps without midnight cutoff)
-        single_date = params.get('date')
-        if single_date:
-            d = parse_date(single_date) or single_date[:10]
-            qs = qs.filter(start_at__date=d)
-        else:
-            date_from = params.get('date_from') or params.get('start_date')
-            date_to = params.get('date_to') or params.get('end_date')
-            
-            if date_from:
-                # If length is 10 (e.g. YYYY-MM-DD), use date__gte to avoid time format mismatch
-                if len(str(date_from)) == 10 and parse_date(str(date_from)):
-                    qs = qs.filter(start_at__date__gte=parse_date(str(date_from)))
-                else:
-                    qs = qs.filter(start_at__gte=parse_datetime(str(date_from)) or date_from)
-                    
-            if date_to:
-                # If length is 10 (e.g. YYYY-MM-DD), use date__lte to include the entire end day up to 23:59:59
-                if len(str(date_to)) == 10 and parse_date(str(date_to)):
-                    qs = qs.filter(start_at__date__lte=parse_date(str(date_to)))
-                else:
-                    qs = qs.filter(start_at__lte=parse_datetime(str(date_to)) or date_to)
-                    
-        # 3. Status filter
+
+        qs = _apply_date_range_filter(qs, params, field_name='start_at')
+
         status_param = params.get('status')
         if status_param and status_param.lower() != 'all':
             if status_param.lower() in ['active', 'upcoming', 'scheduled']:
@@ -753,18 +791,15 @@ class ClassSessionViewSet(viewsets.ModelViewSet):
                 qs = qs.filter(status='completed')
             else:
                 qs = qs.filter(status__iexact=status_param)
-                
-        # 4. Staff / Trainer filter
-        staff_id = params.get('staff') or params.get('staff_id') or params.get('trainer') or params.get('trainer_id')
-        if staff_id:
-            qs = qs.filter(staff_id=staff_id)
-            
-        # 5. Template / Class filter
+
+        staff_ids = _extract_uuid_list(params)
+        if staff_ids:
+            qs = qs.filter(staff_id__in=staff_ids)
+
         template_id = params.get('template') or params.get('template_id') or params.get('class_id') or params.get('class_template')
         if template_id:
             qs = qs.filter(template_id=template_id)
-            
-        # 6. Room filter
+
         room_id = params.get('room') or params.get('room_id')
         if room_id:
             qs = qs.filter(room_id=room_id)
@@ -1802,7 +1837,14 @@ class AppointmentViewSet(viewsets.ModelViewSet):
         elif user.role == UserRole.TRAINER:
             qs = qs.filter(Q(provider=user) | Q(location__location_staff__staff=user)).distinct()
         
-        status_param = self.request.query_params.get('status')
+        params = self.request.query_params
+        location = params.get('location') or params.get('locationId') or params.get('location_id')
+        if location:
+            qs = qs.filter(location_id=location)
+
+        qs = _apply_date_range_filter(qs, params, field_name='start_at')
+
+        status_param = params.get('status')
         if status_param and status_param.lower() != 'all':
             if status_param.lower() in ['active', 'upcoming', 'scheduled']:
                 qs = qs.filter(status='scheduled')
@@ -1811,9 +1853,18 @@ class AppointmentViewSet(viewsets.ModelViewSet):
             else:
                 qs = qs.filter(status__iexact=status_param)
 
-        client_id = self.request.query_params.get('client')
+        staff_ids = _extract_uuid_list(params)
+        if staff_ids:
+            qs = qs.filter(provider_id__in=staff_ids)
+
+        client_id = params.get('client') or params.get('client_id')
         if client_id:
             qs = qs.filter(client_id=client_id)
+
+        room_id = params.get('room') or params.get('room_id')
+        if room_id:
+            qs = qs.filter(room_id=room_id)
+
         return qs
 
     @action(detail=False, methods=['get'], url_path='availability')
@@ -3018,23 +3069,14 @@ class EventViewSet(viewsets.ModelViewSet):
         elif getattr(self.request.user, 'role', None) == UserRole.CLIENT:
             qs = qs.exclude(status='cancelled')
 
-        # Date range filtering
-        start_date = params.get('start_date')
-        if start_date:
-            parsed_start = parse_date(start_date)
-            if parsed_start:
-                qs = qs.filter(start_at__date__gte=parsed_start)
+        qs = _apply_date_range_filter(qs, params, field_name='start_at')
 
-        end_date = params.get('end_date')
-        if end_date:
-            parsed_end = parse_date(end_date)
-            if parsed_end:
-                qs = qs.filter(start_at__date__lte=parsed_end)
-
-        instructor_id = params.get('instructor') or params.get('instructor_id')
-        if instructor_id:
+        staff_ids = _extract_uuid_list(params)
+        if staff_ids:
             qs = qs.filter(
-                Q(primary_instructor_id=instructor_id) | Q(assistant_instructors__id=instructor_id)
+                Q(primary_instructor_id__in=staff_ids) |
+                Q(assistant_instructors__id__in=staff_ids) |
+                Q(sessions__instructor_id__in=staff_ids)
             ).distinct()
 
         return qs
