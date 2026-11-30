@@ -1399,10 +1399,33 @@ class EventCreateUpdateSerializer(serializers.ModelSerializer):
         return super().to_internal_value(normalized)
 
     def validate(self, data):
+        from zoneinfo import ZoneInfo
         start_at = data.get('start_at', getattr(self.instance, 'start_at', None))
         end_at = data.get('end_at', getattr(self.instance, 'end_at', None))
         if start_at and end_at and end_at <= start_at:
             raise serializers.ValidationError({"end_at": "Event end time must be after start time."})
+
+        location = data.get('location') or getattr(self.instance, 'location', None)
+        room = data.get('room') or getattr(self.instance, 'room', None)
+        if location and room and room.location_id != location.id:
+            raise serializers.ValidationError({"room": "Selected room does not belong to the selected location."})
+
+        event_type = data.get('event_type', getattr(self.instance, 'event_type', 'single'))
+        if event_type == 'single' and start_at and end_at:
+            tz_name = getattr(location, 'timezone', 'UTC') or 'UTC'
+            try:
+                tz = ZoneInfo(tz_name)
+            except Exception:
+                tz = ZoneInfo('UTC')
+            local_start = start_at.astimezone(tz) if timezone.is_aware(start_at) else start_at
+            local_end = end_at.astimezone(tz) if timezone.is_aware(end_at) else end_at
+            if local_start.date() != local_end.date():
+                msg = "A single session event cannot span multiple days. Start and end dates must be on the same day."
+                raise serializers.ValidationError({"end_at": msg, "detail": msg})
+            sessions_data = data.get('sessions')
+            if sessions_data and len(sessions_data) > 1:
+                msg = "A single session event cannot have multiple sessions across different days."
+                raise serializers.ValidationError({"sessions": msg, "detail": msg})
 
         reg_opens = data.get('registration_opens_at', getattr(self.instance, 'registration_opens_at', None))
         reg_closes = data.get('registration_closes_at', getattr(self.instance, 'registration_closes_at', None))
@@ -1417,11 +1440,6 @@ class EventCreateUpdateSerializer(serializers.ModelSerializer):
         capacity = data.get('capacity', getattr(self.instance, 'capacity', None))
         if capacity is not None and capacity <= 0:
             raise serializers.ValidationError({"capacity": "Capacity must be greater than zero."})
-
-        location = data.get('location') or getattr(self.instance, 'location', None)
-        room = data.get('room') or getattr(self.instance, 'room', None)
-        if location and room and room.location_id != location.id:
-            raise serializers.ValidationError({"room": "Selected room does not belong to the selected location."})
 
         return data
 

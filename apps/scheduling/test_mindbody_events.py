@@ -600,3 +600,73 @@ class MindbodyEventsTestCase(APITestCase):
         ev_item = res_events.data['results'][0] if 'results' in res_events.data else res_events.data[0]
         self.assertIn('primary_instructor_name', ev_item)
         self.assertIn('staff_image', ev_item)
+
+    def test_single_session_event_restricted_to_single_day(self):
+        self.client.force_authenticate(user=self.owner)
+        base_day = (timezone.now() + timedelta(days=5)).replace(hour=9, minute=0, second=0, microsecond=0)
+
+        single_day_payload = {
+            "title": "Single Day Workshop",
+            "category": "workshop",
+            "location": str(self.location.id),
+            "room": str(self.room.id),
+            "primary_instructor": str(self.trainer.id),
+            "event_type": "single",
+            "start_at": base_day.isoformat(),
+            "end_at": (base_day + timedelta(hours=3)).isoformat(),
+            "capacity": 15,
+            "is_free": True,
+        }
+        res_ok = self.client.post('/api/v1/scheduling/workshops/', single_day_payload, format='json')
+        self.assertEqual(res_ok.status_code, status.HTTP_201_CREATED)
+        event_id = res_ok.data['id']
+
+        multi_day_payload = {
+            **single_day_payload,
+            "title": "Multi Day Single Event Invalid",
+            "end_at": (base_day + timedelta(days=2, hours=3)).isoformat(),
+        }
+        res_multi = self.client.post('/api/v1/scheduling/workshops/', multi_day_payload, format='json')
+        self.assertEqual(res_multi.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("end_at", res_multi.data)
+
+        month_span_payload = {
+            **single_day_payload,
+            "title": "Month Span Single Event Invalid",
+            "end_at": (base_day + timedelta(days=30)).isoformat(),
+        }
+        res_month = self.client.post('/api/v1/scheduling/workshops/', month_span_payload, format='json')
+        self.assertEqual(res_month.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("end_at", res_month.data)
+
+        res_patch = self.client.patch(
+            f'/api/v1/scheduling/workshops/{event_id}/',
+            {"end_at": (base_day + timedelta(days=1, hours=2)).isoformat()},
+            format='json'
+        )
+        self.assertEqual(res_patch.status_code, status.HTTP_400_BAD_REQUEST)
+
+        series_payload = {
+            **multi_day_payload,
+            "title": "Valid Multi-Day Series",
+            "event_type": "series",
+        }
+        res_series = self.client.post('/api/v1/scheduling/workshops/', series_payload, format='json')
+        self.assertEqual(res_series.status_code, status.HTTP_201_CREATED)
+
+        ny_location = Location.objects.create(
+            tenant=self.tenant, name="New York Studio", address="200 Broadway", timezone="America/New_York"
+        )
+        ny_evening_payload = {
+            "title": "NY Evening Workshop",
+            "category": "workshop",
+            "location": str(ny_location.id),
+            "primary_instructor": str(self.trainer.id),
+            "event_type": "single",
+            "start_at": "2026-12-10T23:00:00Z",
+            "end_at": "2026-12-11T02:00:00Z",
+            "capacity": 15,
+            "is_free": True,
+        }
+        res_ny = self.client.post('/api/v1/scheduling/workshops/', ny_evening_payload, format='json')
+        self.assertEqual(res_ny.status_code, status.HTTP_201_CREATED)
