@@ -165,6 +165,8 @@ def enroll_client(*, tenant, event_id, client, is_complimentary=False, notes="")
                         credit_source=None,
                         notes=notes
                     )
+                from .tasks import notify_event_enrollment_activity
+                notify_event_enrollment_activity(enrollment, action='waitlisted')
                 return enrollment, 'waitlisted'
             else:
                 raise EventCapacityError("Event capacity and waitlist are both completely full.")
@@ -231,6 +233,9 @@ def enroll_client(*, tenant, event_id, client, is_complimentary=False, notes="")
             notes=notes
         )
 
+    from .tasks import notify_event_enrollment_activity
+    notify_event_enrollment_activity(enrollment, action='registered')
+
     return enrollment, 'registered'
 
 
@@ -278,6 +283,9 @@ def cancel_enrollment(*, enrollment_id, user, reason="") -> EventEnrollment:
     enrollment.cancelled_at = now
     enrollment.cancellation_reason = reason
     enrollment.save()
+
+    from .tasks import notify_event_enrollment_activity
+    notify_event_enrollment_activity(enrollment, action='cancelled')
 
     # Waitlist Promotion
     if was_registered:

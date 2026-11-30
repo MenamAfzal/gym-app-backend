@@ -33,18 +33,29 @@ from uuid import UUID
 
 @dataclass
 class NotificationEvent:
-    """
-    Base domain event for the notification engine.
-    All platform events inherit from this.
-    """
     tenant_id:    UUID
     recipient_id: UUID
     entity_id:    Optional[UUID] = None
     context_data: Dict[str, Any] = field(default_factory=dict)
-    
+    event_type_override: Optional[str] = field(default=None, init=False, repr=False)
+
+    def __init__(
+        self,
+        tenant_id: UUID,
+        recipient_id: UUID,
+        entity_id: Optional[UUID] = None,
+        context_data: Optional[Dict[str, Any]] = None,
+        event_type: Optional[str] = None,
+    ):
+        self.tenant_id = tenant_id
+        self.recipient_id = recipient_id
+        self.entity_id = entity_id
+        self.context_data = context_data or {}
+        self.event_type_override = event_type
+
     @property
     def event_type(self) -> str:
-        return getattr(self, '_event_type', 'unknown')
+        return self.event_type_override or getattr(self, '_event_type', 'unknown')
 
 
 @dataclass

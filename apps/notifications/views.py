@@ -111,9 +111,27 @@ class NotificationInboxViewSet(viewsets.ReadOnlyModelViewSet):
         return NotificationInboxSerializer
 
     def get_queryset(self):
-        return NotificationInbox.objects.filter(
+        qs = NotificationInbox.objects.filter(
             recipient=self.request.user,
         ).order_by('-created_at')
+        params = self.request.query_params
+        is_read = params.get('is_read')
+        if is_read is not None and str(is_read).strip() != '':
+            val = str(is_read).strip().lower()
+            if val in ('true', '1', 'yes'):
+                qs = qs.filter(is_read=True)
+            elif val in ('false', '0', 'no'):
+                qs = qs.filter(is_read=False)
+        notification_type = params.get('notification_type') or params.get('type')
+        if notification_type:
+            qs = qs.filter(notification_type__iexact=str(notification_type).strip())
+        source = params.get('source')
+        if source:
+            qs = qs.filter(source__iexact=str(source).strip())
+        priority = params.get('priority')
+        if priority:
+            qs = qs.filter(priority__iexact=str(priority).strip())
+        return qs
 
     @action(detail=True, methods=['post'], url_path='read')
     def mark_read(self, request, pk=None):

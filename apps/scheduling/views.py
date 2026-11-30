@@ -573,9 +573,23 @@ class StaffAvailabilityViewSet(viewsets.ModelViewSet):
             action='create',
         )
         if getattr(user, 'role', None) == UserRole.TRAINER and not serializer.validated_data.get('staff'):
-            serializer.save(tenant=tenant, staff=user)
+            instance = serializer.save(tenant=tenant, staff=user)
         else:
-            serializer.save(tenant=tenant)
+            instance = serializer.save(tenant=tenant)
+
+        from .tasks import notify_staff_availability_activity
+        notify_staff_availability_activity(
+            tenant=tenant or getattr(instance, 'tenant', None),
+            staff=instance.staff,
+            weekday_or_date=instance.weekday_or_date,
+            start_time=instance.start_time,
+            end_time=instance.end_time,
+            is_blackout=instance.is_blackout,
+            action='created',
+            location=instance.location,
+            actor=user,
+            entity_id=instance.id,
+        )
 
     def perform_update(self, serializer):
         instance = serializer.instance
@@ -596,7 +610,21 @@ class StaffAvailabilityViewSet(viewsets.ModelViewSet):
             action='update',
             current_instance=instance,
         )
-        serializer.save()
+        updated = serializer.save()
+
+        from .tasks import notify_staff_availability_activity
+        notify_staff_availability_activity(
+            tenant=getattr(self.request, 'tenant', None) or getattr(updated, 'tenant', None) or getattr(updated.staff, 'tenant', None),
+            staff=updated.staff,
+            weekday_or_date=updated.weekday_or_date,
+            start_time=updated.start_time,
+            end_time=updated.end_time,
+            is_blackout=updated.is_blackout,
+            action='updated',
+            location=updated.location,
+            actor=self.request.user,
+            entity_id=updated.id,
+        )
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -610,7 +638,31 @@ class StaffAvailabilityViewSet(viewsets.ModelViewSet):
             action='delete',
             current_instance=instance,
         )
-        return super().destroy(request, *args, **kwargs)
+        staff_obj = instance.staff
+        tenant_obj = getattr(request, 'tenant', None) or getattr(instance, 'tenant', None) or getattr(staff_obj, 'tenant', None)
+        weekday_val = instance.weekday_or_date
+        start_val = instance.start_time
+        end_val = instance.end_time
+        blackout_val = instance.is_blackout
+        loc_obj = instance.location
+        avail_id = instance.id
+
+        response = super().destroy(request, *args, **kwargs)
+
+        from .tasks import notify_staff_availability_activity
+        notify_staff_availability_activity(
+            tenant=tenant_obj,
+            staff=staff_obj,
+            weekday_or_date=weekday_val,
+            start_time=start_val,
+            end_time=end_val,
+            is_blackout=blackout_val,
+            action='deleted',
+            location=loc_obj,
+            actor=request.user,
+            entity_id=avail_id,
+        )
+        return response
 
 
 class ClassTemplateViewSet(viewsets.ModelViewSet):
@@ -1506,6 +1558,9 @@ class BookingViewSet(viewsets.ModelViewSet):
             except Exception:
                 pass
 
+        from .tasks import notify_session_booking_activity
+        notify_session_booking_activity(booking, action='booked', actor=request.user)
+
         # Emit Rewards Event
         try:
             from apps.rewards.events import RewardEvent
@@ -1571,8 +1626,28 @@ class BookingViewSet(viewsets.ModelViewSet):
                     pkg.credits_remaining += booking.credits_used
                     pkg.save()
 
-        from .tasks import process_waitlist_promotion_job
+        from .tasks import process_waitlist_promotion_job, notify_session_booking_activity
         process_waitlist_promotion_job.delay(str(session.id))
+        notify_session_booking_activity(booking, action='cancelled', actor=request.user)
+
+        try:
+            from apps.notifications.services import NotificationService
+            from apps.notifications.events import BookingCancelledEvent
+            client_name = booking.client.profile.first_name if hasattr(booking.client, 'profile') and booking.client.profile else booking.client.email
+            t_id = booking.tenant_id or (booking_tenant.id if hasattr(booking_tenant, 'id') else booking_tenant)
+            if t_id:
+                NotificationService.handle_event(BookingCancelledEvent(
+                    tenant_id=t_id,
+                    recipient_id=booking.client_id,
+                    entity_id=booking.id,
+                    context_data={
+                        'client_name': client_name,
+                        'class_name': session.template.name if session.template else 'Class',
+                        'class_time': str(session.start_at),
+                    }
+                ))
+        except Exception:
+            pass
 
         # Emit Rewards Event
         try:
@@ -2113,6 +2188,9 @@ class AppointmentViewSet(viewsets.ModelViewSet):
             status='scheduled'
         )
 
+        from .tasks import notify_appointment_booking_activity
+        notify_appointment_booking_activity(appointment, action='booked')
+
         return Response(AppointmentSerializer(appointment).data, status=status.HTTP_201_CREATED)
 
     @transaction.atomic
@@ -2256,8 +2334,8 @@ class SubstituteRequestViewSet(viewsets.ModelViewSet):
             status='open'
         )
 
-        # Trigger SubstituteBroadcastJob
-        from .tasks import process_substitute_broadcast_job
+        from .tasks import process_substitute_broadcast_job, notify_substitute_activity
+        notify_substitute_activity(sub_req, action='requested', actor=request.user)
         process_substitute_broadcast_job.delay(str(sub_req.id))
 
         return Response(SubstituteRequestSerializer(sub_req).data, status=status.HTTP_201_CREATED)
@@ -2314,12 +2392,12 @@ class SubstituteRequestViewSet(viewsets.ModelViewSet):
         sub_req.accepted_by_staff = target_trainer
         sub_req.save()
 
-        # Update session
         old_staff = session.staff
         session.staff = target_trainer
         session.save()
 
-        from .tasks import notify_session_rescheduled
+        from .tasks import notify_session_rescheduled, notify_substitute_activity
+        notify_substitute_activity(sub_req, action='assigned', actor=request.user)
         notify_session_rescheduled(
             session,
             old_staff=old_staff,

@@ -308,13 +308,17 @@ class NotificationService:
                 delivery_policy = DeliveryPolicy.PUSH_AND_EMAIL
                 is_mandatory = True
         else:
-            # No automation configured — use sensible system defaults
             title, body, priority, notification_type, delivery_policy, is_mandatory = \
                 NotificationService._system_defaults(event)
-            if event.context_data and event.context_data.get('title'):
-                title = event.context_data.get('title')
-            if event.context_data and event.context_data.get('body'):
-                body = event.context_data.get('body')
+            if event.context_data:
+                if event.context_data.get('title'):
+                    title = event.context_data.get('title')
+                if event.context_data.get('body'):
+                    body = event.context_data.get('body')
+                if event.context_data.get('notification_type'):
+                    notification_type = event.context_data.get('notification_type')
+                if event.context_data.get('priority'):
+                    priority = event.context_data.get('priority')
 
         # Check user notification preference (unless mandatory)
         if not is_mandatory:
@@ -509,7 +513,87 @@ class NotificationService:
                 NotificationPriority.HIGH,
                 NotificationType.CLASS,
                 DeliveryPolicy.PUSH_AND_EMAIL,
-                True,   # Always send email + push for missed session follow-up
+                True,
+            ),
+            'substitute_request_broadcast': (
+                'Substitute Request',
+                'A class substitution request is available.',
+                NotificationPriority.HIGH,
+                NotificationType.CLASS,
+                DeliveryPolicy.PUSH_ONLY,
+                False,
+            ),
+            'substitute_request_created': (
+                'Substitute Required',
+                'A staff member has requested a substitute for an upcoming session.',
+                NotificationPriority.HIGH,
+                NotificationType.CLASS,
+                DeliveryPolicy.PUSH_ONLY,
+                False,
+            ),
+            'substitute_assigned': (
+                'Substitute Assigned',
+                'A substitute instructor has been assigned to the session.',
+                NotificationPriority.HIGH,
+                NotificationType.CLASS,
+                DeliveryPolicy.PUSH_ONLY,
+                False,
+            ),
+            'staff_booking_activity': (
+                'New Session Booking',
+                'A client has booked an upcoming session.',
+                NotificationPriority.NORMAL,
+                NotificationType.BOOKING,
+                DeliveryPolicy.PUSH_ONLY,
+                False,
+            ),
+            'staff_booking_cancelled': (
+                'Session Booking Cancelled',
+                'A client has cancelled their session booking.',
+                NotificationPriority.NORMAL,
+                NotificationType.BOOKING,
+                DeliveryPolicy.PUSH_ONLY,
+                False,
+            ),
+            'staff_appointment_booked': (
+                'New Appointment Booked',
+                'A client has booked an appointment.',
+                NotificationPriority.NORMAL,
+                NotificationType.APPOINTMENT,
+                DeliveryPolicy.PUSH_ONLY,
+                False,
+            ),
+            'staff_appointment_cancelled': (
+                'Appointment Cancelled',
+                'An appointment has been cancelled.',
+                NotificationPriority.HIGH,
+                NotificationType.APPOINTMENT,
+                DeliveryPolicy.PUSH_ONLY,
+                False,
+            ),
+            'staff_unavailable_marked': (
+                'Staff Marked Unavailable',
+                'A staff member has marked an unavailable / blackout period.',
+                NotificationPriority.HIGH,
+                NotificationType.SYSTEM,
+                DeliveryPolicy.PUSH_ONLY,
+                False,
+            ),
+            'staff_availability_changed': (
+                'Staff Working Hours Updated',
+                'A staff member working hours or availability schedule was updated.',
+                NotificationPriority.NORMAL,
+                NotificationType.SYSTEM,
+                DeliveryPolicy.PUSH_ONLY,
+                False,
+            ),
+            'event_enrollment_activity': (
+                'Event Registration Update',
+                'A client has enrolled or updated their event registration.',
+                NotificationPriority.NORMAL,
+                NotificationType.BOOKING,
+                DeliveryPolicy.PUSH_ONLY,
+                False,
             ),
         }
 

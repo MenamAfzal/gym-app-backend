@@ -3268,6 +3268,187 @@ class CrossMidnightStaffAvailabilityTests(TestCase):
         self.assertEqual(event_multi_ids, {str(e1.id), str(e2.id)})
         self.assertNotIn(str(e3.id), event_multi_ids)
 
+    @patch('apps.notifications.tasks.deliver_inbox_task.delay')
+    @patch('apps.scheduling.tasks.process_waitlist_promotion_job.delay')
+    def test_general_activity_notifications_for_admin_portal_and_staff_app(self, mock_waitlist_delay, mock_deliver_delay):
+        from datetime import timezone as dt_timezone
+        from apps.notifications.models import NotificationInbox
+        from apps.scheduling.models import StaffLocation, PackageType, Package
+
+        manager = User.objects.create_user(
+            email="manager@bostongym.com", password="password123", role=UserRole.GYM_MANAGER, tenant=self.tenant
+        )
+        StaffLocation.objects.create(tenant=self.tenant, staff=manager, location=self.loc_boston)
+        StaffLocation.objects.create(tenant=self.tenant, staff=self.trainer1, location=self.loc_boston)
+        StaffLocation.objects.create(tenant=self.tenant, staff=self.trainer2, location=self.loc_boston)
+
+        pkg_type = PackageType.objects.create(
+            tenant=self.tenant, location=self.loc_boston, name="20-Pack", credit_count=20, price=200.00, validity_days=60
+        )
+        Package.objects.create(
+            tenant=self.tenant, client=self.client1, package_type=pkg_type,
+            status='active', credits_remaining=20, expires_at=timezone.now() + timedelta(days=30)
+        )
+
+        target_date = (timezone.now() + timedelta(days=5)).date()
+        template = ClassTemplate.objects.create(
+            tenant=self.tenant, location=self.loc_boston, name="Morning HIIT", duration_min=60, default_capacity=15
+        )
+        s_start = timezone.make_aware(datetime.combine(target_date, time(9, 0)), dt_timezone.utc)
+        session = ClassSession.objects.create(
+            tenant=self.tenant, template=template, staff=self.trainer1,
+            start_at=s_start, end_at=s_start + timedelta(hours=1), capacity=15, status='scheduled'
+        )
+
+        self.client.force_authenticate(user=self.client1)
+        res_book = self.client.post(
+            '/api/v1/scheduling/bookings/',
+            {"session": str(session.id)},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_book.status_code, 201)
+        booking_id = res_book.data['id']
+
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=self.trainer1,
+                notification_type='BOOKING',
+                action_payload__activity_type='staff_booking_activity',
+            ).exists()
+        )
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=self.owner,
+                notification_type='BOOKING',
+                action_payload__activity_type='staff_booking_activity',
+            ).exists()
+        )
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=manager,
+                notification_type='BOOKING',
+                action_payload__activity_type='staff_booking_activity',
+            ).exists()
+        )
+
+        res_cancel = self.client.delete(
+            f'/api/v1/scheduling/bookings/{booking_id}/',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_cancel.status_code, 200)
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=self.trainer1,
+                action_payload__activity_type='staff_booking_cancelled',
+            ).exists()
+        )
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=self.owner,
+                action_payload__activity_type='staff_booking_cancelled',
+            ).exists()
+        )
+
+        self.client.force_authenticate(user=self.trainer1)
+        res_blackout = self.client.post(
+            '/api/v1/scheduling/staff-availability/',
+            {
+                "staff": str(self.trainer1.id),
+                "location": str(self.loc_boston.id),
+                "weekday_or_date": str(target_date + timedelta(days=2)),
+                "start_time": "12:00:00",
+                "end_time": "16:00:00",
+                "is_blackout": True,
+            },
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_blackout.status_code, 201)
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=self.owner,
+                action_payload__activity_type='staff_unavailable_marked',
+            ).exists()
+        )
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=manager,
+                action_payload__activity_type='staff_unavailable_marked',
+            ).exists()
+        )
+
+        res_hours = self.client.post(
+            '/api/v1/scheduling/staff-availability/',
+            {
+                "staff": str(self.trainer1.id),
+                "location": str(self.loc_boston.id),
+                "weekday_or_date": "wednesday",
+                "start_time": "08:00:00",
+                "end_time": "14:00:00",
+                "is_blackout": False,
+            },
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_hours.status_code, 201)
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=self.owner,
+                action_payload__activity_type='staff_availability_changed',
+            ).exists()
+        )
+
+        res_sub_req = self.client.post(
+            '/api/v1/scheduling/substitute-requests/',
+            {"session": str(session.id)},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_sub_req.status_code, 201)
+        sub_req_id = res_sub_req.data['id']
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=self.owner,
+                action_payload__activity_type='substitute_request_created',
+            ).exists()
+        )
+
+        self.client.force_authenticate(user=self.trainer2)
+        res_sub_accept = self.client.post(
+            f'/api/v1/scheduling/substitute-requests/{sub_req_id}/accept/',
+            {},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_sub_accept.status_code, 200)
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=self.trainer1,
+                action_payload__activity_type='substitute_assigned',
+            ).exists()
+        )
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=self.trainer2,
+                action_payload__activity_type='substitute_assigned',
+            ).exists()
+        )
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=self.owner,
+                action_payload__activity_type='substitute_assigned',
+            ).exists()
+        )
+
+        self.client.force_authenticate(user=self.owner)
+        res_inbox = self.client.get(
+            '/api/v1/notifications/inbox/?is_read=false',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_inbox.status_code, 200)
+        self.assertGreaterEqual(res_inbox.data['count'], 5)
+
 
 
 

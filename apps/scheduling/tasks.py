@@ -107,6 +107,530 @@ def _resolve_user_display_name(user, default_label: str = "your trainer") -> str
     return getattr(user, "email", None) or default_label
 
 
+def _format_activity_datetime(dt) -> str:
+    if not dt:
+        return ""
+    try:
+        return dt.strftime('%A, %b %d at %I:%M %p UTC')
+    except Exception:
+        return str(dt)
+
+
+def get_tenant_admin_recipients(tenant, location=None, exclude_user_ids=None) -> list:
+    if not tenant:
+        return []
+    excluded = {str(uid) for uid in (exclude_user_ids or []) if uid}
+    location_id = getattr(location, 'id', location)
+
+    owners = list(
+        User.objects.filter(
+            tenant=tenant,
+            role=UserRole.GYM_OWNER,
+            is_active=True,
+        )
+    )
+    managers_qs = User.objects.filter(
+        tenant=tenant,
+        role=UserRole.GYM_MANAGER,
+        is_active=True,
+    )
+    if location_id:
+        managers_qs = managers_qs.filter(
+            models.Q(staff_locations__location_id=location_id)
+            | models.Q(profile__primary_location_id=location_id)
+            | models.Q(staff_locations__isnull=True)
+        ).distinct()
+
+    recipients = []
+    seen = set()
+    for user in owners + list(managers_qs):
+        uid_str = str(user.id)
+        if uid_str in excluded or uid_str in seen:
+            continue
+        seen.add(uid_str)
+        recipients.append(user)
+    return recipients
+
+
+def _emit_activity_notification(
+    *,
+    tenant_id,
+    recipient_id,
+    event_type: str,
+    title: str,
+    body: str,
+    notification_type: str,
+    priority: str = 'NORMAL',
+    entity_id=None,
+    extra_payload: dict | None = None,
+    idempotency_suffix: str = '',
+) -> None:
+    if not tenant_id or not recipient_id:
+        return
+    try:
+        from apps.notifications.events import NotificationEvent
+        from apps.notifications.services import NotificationService
+        import uuid as uuid_cls
+
+        suffix = idempotency_suffix or str(entity_id or uuid_cls.uuid4())
+        idempotency_key = f"{event_type}:{recipient_id}:{suffix}"
+        payload = {
+            'title': title,
+            'body': body,
+            'notification_type': notification_type,
+            'priority': priority,
+            'activity_type': event_type,
+            'idempotency_key': idempotency_key,
+            **(extra_payload or {}),
+        }
+        NotificationService.handle_event(
+            NotificationEvent(
+                tenant_id=tenant_id,
+                recipient_id=recipient_id,
+                entity_id=entity_id,
+                event_type=event_type,
+                context_data=payload,
+            )
+        )
+    except Exception as exc:
+        logger.warning("Failed to emit activity notification %s to %s: %s", event_type, recipient_id, exc)
+
+
+def notify_session_booking_activity(booking, *, action: str = 'booked', actor=None) -> None:
+    try:
+        session = getattr(booking, 'session', None)
+        tenant = getattr(booking, 'tenant', None) or getattr(session, 'tenant', None)
+        client = getattr(booking, 'client', None)
+        if not session or not tenant or not client:
+            return
+
+        template = getattr(session, 'template', None)
+        location = getattr(template, 'location', None)
+        class_name = getattr(template, 'name', None) or 'Class Session'
+        location_name = getattr(location, 'name', None) or ''
+        room_name = getattr(getattr(session, 'room', None), 'name', None) or ''
+        staff_user = getattr(session, 'staff', None)
+        client_name = _resolve_user_display_name(client, default_label='A client')
+        staff_name = _resolve_user_display_name(staff_user, default_label='Unassigned')
+        time_str = _format_activity_datetime(getattr(session, 'start_at', None))
+        stamp = timezone.now().isoformat()
+
+        base_payload = {
+            'entity_type': 'booking',
+            'booking_id': str(booking.id),
+            'session_id': str(session.id),
+            'class_name': class_name,
+            'class_time': time_str,
+            'start_at': session.start_at.isoformat() if getattr(session, 'start_at', None) else '',
+            'client_id': str(client.id),
+            'client_name': client_name,
+            'staff_id': str(staff_user.id) if staff_user else None,
+            'staff_name': staff_name,
+            'location_id': str(location.id) if location else None,
+            'location_name': location_name,
+            'room_name': room_name,
+            'status': booking.status,
+        }
+
+        if action == 'booked':
+            event_type = 'staff_booking_activity'
+            staff_title = f"New Session Booking: {class_name}"
+            staff_body = f"{client_name} booked your session '{class_name}' scheduled for {time_str}."
+            admin_title = f"New Session Booking: {class_name}"
+            admin_body = f"{client_name} booked '{class_name}' with {staff_name} for {time_str}."
+        else:
+            event_type = 'staff_booking_cancelled'
+            reason = getattr(booking, 'cancellation_reason', '') or ''
+            reason_suffix = f" Reason: {reason}." if reason else ""
+            staff_title = f"Session Booking Cancelled: {class_name}"
+            staff_body = f"{client_name} cancelled their booking for your session '{class_name}' on {time_str}.{reason_suffix}"
+            admin_title = f"Session Booking Cancelled: {class_name}"
+            admin_body = f"{client_name} cancelled their booking for '{class_name}' with {staff_name} on {time_str}.{reason_suffix}"
+
+        notified_ids = set()
+        if staff_user and getattr(staff_user, 'is_active', True):
+            _emit_activity_notification(
+                tenant_id=tenant.id,
+                recipient_id=staff_user.id,
+                event_type=event_type,
+                title=staff_title,
+                body=staff_body,
+                notification_type='BOOKING',
+                priority='NORMAL',
+                entity_id=booking.id,
+                extra_payload={**base_payload, 'recipient_role': 'staff'},
+                idempotency_suffix=f"{booking.id}:{action}:{stamp}",
+            )
+            notified_ids.add(str(staff_user.id))
+
+        for admin_user in get_tenant_admin_recipients(tenant, location=location, exclude_user_ids=notified_ids):
+            _emit_activity_notification(
+                tenant_id=tenant.id,
+                recipient_id=admin_user.id,
+                event_type=event_type,
+                title=admin_title,
+                body=admin_body,
+                notification_type='BOOKING',
+                priority='NORMAL',
+                entity_id=booking.id,
+                extra_payload={**base_payload, 'recipient_role': 'admin'},
+                idempotency_suffix=f"{booking.id}:{action}:{stamp}",
+            )
+    except Exception as exc:
+        logger.warning("Failed in notify_session_booking_activity: %s", exc)
+
+
+def notify_appointment_booking_activity(appointment, *, action: str = 'booked', is_early_cancel: bool = True) -> None:
+    try:
+        tenant = getattr(appointment, 'tenant', None)
+        client = getattr(appointment, 'client', None)
+        provider = getattr(appointment, 'provider', None)
+        location = getattr(appointment, 'location', None)
+        if not tenant or not client:
+            return
+
+        client_name = _resolve_user_display_name(client, default_label='A client')
+        provider_name = _resolve_user_display_name(provider, default_label='Staff')
+        location_name = getattr(location, 'name', None) or ''
+        time_str = _format_activity_datetime(getattr(appointment, 'start_at', None))
+        stamp = timezone.now().isoformat()
+
+        base_payload = {
+            'entity_type': 'appointment',
+            'appointment_id': str(appointment.id),
+            'start_at': appointment.start_at.isoformat() if getattr(appointment, 'start_at', None) else '',
+            'end_at': appointment.end_at.isoformat() if getattr(appointment, 'end_at', None) else '',
+            'appointment_time': time_str,
+            'client_id': str(client.id),
+            'client_name': client_name,
+            'provider_id': str(provider.id) if provider else None,
+            'provider_name': provider_name,
+            'staff_id': str(provider.id) if provider else None,
+            'staff_name': provider_name,
+            'location_id': str(location.id) if location else None,
+            'location_name': location_name,
+            'status': appointment.status,
+        }
+
+        if action == 'booked':
+            event_type = 'staff_appointment_booked'
+            priority = 'NORMAL'
+            staff_title = "New Appointment Booked"
+            staff_body = f"{client_name} booked an appointment with you for {time_str}."
+            admin_title = "New Appointment Booked"
+            admin_body = f"{client_name} booked an appointment with {provider_name} for {time_str}."
+        else:
+            event_type = 'staff_appointment_cancelled'
+            priority = 'HIGH'
+            staff_title = "Appointment Cancelled"
+            staff_body = f"Your appointment with {client_name} on {time_str} has been cancelled."
+            admin_title = "Appointment Cancelled"
+            admin_body = f"The appointment between {client_name} and {provider_name} on {time_str} has been cancelled."
+
+        notified_ids = set()
+        if provider and getattr(provider, 'is_active', True):
+            _emit_activity_notification(
+                tenant_id=tenant.id,
+                recipient_id=provider.id,
+                event_type=event_type,
+                title=staff_title,
+                body=staff_body,
+                notification_type='APPOINTMENT',
+                priority=priority,
+                entity_id=appointment.id,
+                extra_payload={**base_payload, 'recipient_role': 'staff'},
+                idempotency_suffix=f"{appointment.id}:{action}:{stamp}",
+            )
+            notified_ids.add(str(provider.id))
+
+        for admin_user in get_tenant_admin_recipients(tenant, location=location, exclude_user_ids=notified_ids):
+            _emit_activity_notification(
+                tenant_id=tenant.id,
+                recipient_id=admin_user.id,
+                event_type=event_type,
+                title=admin_title,
+                body=admin_body,
+                notification_type='APPOINTMENT',
+                priority=priority,
+                entity_id=appointment.id,
+                extra_payload={**base_payload, 'recipient_role': 'admin'},
+                idempotency_suffix=f"{appointment.id}:{action}:{stamp}",
+            )
+    except Exception as exc:
+        logger.warning("Failed in notify_appointment_booking_activity: %s", exc)
+
+
+def notify_staff_availability_activity(
+    *,
+    tenant,
+    staff,
+    weekday_or_date: str,
+    start_time,
+    end_time,
+    is_blackout: bool,
+    action: str = 'created',
+    location=None,
+    actor=None,
+    entity_id=None,
+) -> None:
+    try:
+        if not tenant or not staff:
+            return
+        staff_name = _resolve_user_display_name(staff, default_label=getattr(staff, 'email', 'Staff member'))
+        actor_name = _resolve_user_display_name(actor, default_label=staff_name) if actor else staff_name
+        location_name = getattr(location, 'name', None) or 'All Locations'
+        window_str = f"{weekday_or_date} ({start_time} - {end_time})"
+        stamp = timezone.now().isoformat()
+
+        if is_blackout:
+            event_type = 'staff_unavailable_marked'
+            priority = 'HIGH'
+            if action == 'deleted':
+                title = f"Staff Unavailability Removed: {staff_name}"
+                body = f"{actor_name} removed unavailability for {staff_name} on {window_str} ({location_name})."
+            elif action == 'updated':
+                title = f"Staff Unavailability Updated: {staff_name}"
+                body = f"{actor_name} updated unavailability for {staff_name} to {window_str} ({location_name})."
+            else:
+                title = f"Staff Marked Unavailable: {staff_name}"
+                body = f"{staff_name} has been marked unavailable for {window_str} ({location_name})."
+        else:
+            event_type = 'staff_availability_changed'
+            priority = 'NORMAL'
+            if action == 'deleted':
+                title = f"Staff Working Hours Removed: {staff_name}"
+                body = f"{actor_name} removed working hours for {staff_name} on {window_str} ({location_name})."
+            elif action == 'updated':
+                title = f"Staff Working Hours Updated: {staff_name}"
+                body = f"{actor_name} updated working hours for {staff_name} to {window_str} ({location_name})."
+            else:
+                title = f"Staff Working Hours Added: {staff_name}"
+                body = f"{actor_name} added working hours for {staff_name} on {window_str} ({location_name})."
+
+        base_payload = {
+            'entity_type': 'staff_availability',
+            'availability_id': str(entity_id) if entity_id else None,
+            'staff_id': str(staff.id),
+            'staff_name': staff_name,
+            'actor_id': str(actor.id) if actor else str(staff.id),
+            'actor_name': actor_name,
+            'weekday_or_date': str(weekday_or_date),
+            'start_time': str(start_time),
+            'end_time': str(end_time),
+            'is_blackout': bool(is_blackout),
+            'action': action,
+            'location_id': str(location.id) if location else None,
+            'location_name': location_name,
+        }
+
+        notified_ids = set()
+        for admin_user in get_tenant_admin_recipients(tenant, location=location):
+            _emit_activity_notification(
+                tenant_id=tenant.id,
+                recipient_id=admin_user.id,
+                event_type=event_type,
+                title=title,
+                body=body,
+                notification_type='SYSTEM',
+                priority=priority,
+                entity_id=entity_id,
+                extra_payload={**base_payload, 'recipient_role': 'admin'},
+                idempotency_suffix=f"{staff.id}:{action}:{stamp}",
+            )
+            notified_ids.add(str(admin_user.id))
+
+        if actor and actor.id != staff.id and str(staff.id) not in notified_ids and getattr(staff, 'is_active', True):
+            _emit_activity_notification(
+                tenant_id=tenant.id,
+                recipient_id=staff.id,
+                event_type=event_type,
+                title=title,
+                body=body,
+                notification_type='SYSTEM',
+                priority=priority,
+                entity_id=entity_id,
+                extra_payload={**base_payload, 'recipient_role': 'staff'},
+                idempotency_suffix=f"{staff.id}:{action}:{stamp}",
+            )
+    except Exception as exc:
+        logger.warning("Failed in notify_staff_availability_activity: %s", exc)
+
+
+def notify_substitute_activity(sub_req, *, action: str = 'requested', actor=None) -> None:
+    try:
+        session = getattr(sub_req, 'session', None)
+        tenant = getattr(sub_req, 'tenant', None) or getattr(session, 'tenant', None)
+        if not session or not tenant:
+            return
+
+        template = getattr(session, 'template', None)
+        location = getattr(template, 'location', None)
+        class_name = getattr(template, 'name', None) or 'Class Session'
+        location_name = getattr(location, 'name', None) or ''
+        time_str = _format_activity_datetime(getattr(session, 'start_at', None))
+        requested_by = getattr(sub_req, 'requested_by_staff', None)
+        accepted_by = getattr(sub_req, 'accepted_by_staff', None)
+        requester_name = _resolve_user_display_name(requested_by, default_label='Staff member')
+        substitute_name = _resolve_user_display_name(accepted_by, default_label='Substitute trainer')
+        stamp = timezone.now().isoformat()
+
+        base_payload = {
+            'entity_type': 'substitute_request',
+            'substitute_request_id': str(sub_req.id),
+            'session_id': str(session.id),
+            'class_name': class_name,
+            'class_time': time_str,
+            'start_at': session.start_at.isoformat() if getattr(session, 'start_at', None) else '',
+            'requested_by_id': str(requested_by.id) if requested_by else None,
+            'requested_by_name': requester_name,
+            'accepted_by_id': str(accepted_by.id) if accepted_by else None,
+            'accepted_by_name': substitute_name if accepted_by else None,
+            'location_id': str(location.id) if location else None,
+            'location_name': location_name,
+            'status': sub_req.status,
+        }
+
+        if action == 'requested':
+            title = f"Substitute Required: {class_name}"
+            body = f"{requester_name} requested a substitute for '{class_name}' on {time_str} ({location_name})."
+            for admin_user in get_tenant_admin_recipients(tenant, location=location):
+                _emit_activity_notification(
+                    tenant_id=tenant.id,
+                    recipient_id=admin_user.id,
+                    event_type='substitute_request_created',
+                    title=title,
+                    body=body,
+                    notification_type='CLASS',
+                    priority='HIGH',
+                    entity_id=sub_req.id,
+                    extra_payload={**base_payload, 'recipient_role': 'admin'},
+                    idempotency_suffix=f"{sub_req.id}:requested:{stamp}",
+                )
+        elif action == 'assigned':
+            title = f"Substitute Assigned: {class_name}"
+            admin_body = f"{substitute_name} is now covering '{class_name}' for {requester_name} on {time_str}."
+            notified_ids = set()
+
+            if requested_by and getattr(requested_by, 'is_active', True):
+                _emit_activity_notification(
+                    tenant_id=tenant.id,
+                    recipient_id=requested_by.id,
+                    event_type='substitute_assigned',
+                    title=title,
+                    body=f"{substitute_name} has been assigned to cover your session '{class_name}' on {time_str}.",
+                    notification_type='CLASS',
+                    priority='HIGH',
+                    entity_id=sub_req.id,
+                    extra_payload={**base_payload, 'recipient_role': 'requesting_staff'},
+                    idempotency_suffix=f"{sub_req.id}:assigned:{stamp}",
+                )
+                notified_ids.add(str(requested_by.id))
+
+            if accepted_by and getattr(accepted_by, 'is_active', True) and str(accepted_by.id) not in notified_ids:
+                _emit_activity_notification(
+                    tenant_id=tenant.id,
+                    recipient_id=accepted_by.id,
+                    event_type='substitute_assigned',
+                    title=title,
+                    body=f"You have been assigned to cover '{class_name}' for {requester_name} on {time_str}.",
+                    notification_type='CLASS',
+                    priority='HIGH',
+                    entity_id=sub_req.id,
+                    extra_payload={**base_payload, 'recipient_role': 'substitute_staff'},
+                    idempotency_suffix=f"{sub_req.id}:assigned:{stamp}",
+                )
+                notified_ids.add(str(accepted_by.id))
+
+            for admin_user in get_tenant_admin_recipients(tenant, location=location, exclude_user_ids=notified_ids):
+                _emit_activity_notification(
+                    tenant_id=tenant.id,
+                    recipient_id=admin_user.id,
+                    event_type='substitute_assigned',
+                    title=title,
+                    body=admin_body,
+                    notification_type='CLASS',
+                    priority='HIGH',
+                    entity_id=sub_req.id,
+                    extra_payload={**base_payload, 'recipient_role': 'admin'},
+                    idempotency_suffix=f"{sub_req.id}:assigned:{stamp}",
+                )
+    except Exception as exc:
+        logger.warning("Failed in notify_substitute_activity: %s", exc)
+
+
+def notify_event_enrollment_activity(enrollment, *, action: str = 'registered') -> None:
+    try:
+        event = getattr(enrollment, 'event', None)
+        tenant = getattr(enrollment, 'tenant', None) or getattr(event, 'tenant', None)
+        client = getattr(enrollment, 'client', None)
+        if not event or not tenant or not client:
+            return
+
+        location = getattr(event, 'location', None)
+        instructor = getattr(event, 'primary_instructor', None)
+        client_name = _resolve_user_display_name(client, default_label='A client')
+        instructor_name = _resolve_user_display_name(instructor, default_label='Unassigned')
+        time_str = _format_activity_datetime(getattr(event, 'start_at', None))
+        stamp = timezone.now().isoformat()
+
+        base_payload = {
+            'entity_type': 'event_enrollment',
+            'enrollment_id': str(enrollment.id),
+            'event_id': str(event.id),
+            'event_title': event.title,
+            'start_at': event.start_at.isoformat() if getattr(event, 'start_at', None) else '',
+            'client_id': str(client.id),
+            'client_name': client_name,
+            'staff_id': str(instructor.id) if instructor else None,
+            'staff_name': instructor_name,
+            'location_id': str(location.id) if location else None,
+            'location_name': getattr(location, 'name', '') if location else '',
+            'status': enrollment.status,
+        }
+
+        if action == 'cancelled':
+            title = f"Event Cancellation: {event.title}"
+            staff_body = f"{client_name} cancelled their enrollment for your event '{event.title}' on {time_str}."
+            admin_body = f"{client_name} cancelled their enrollment for '{event.title}' ({time_str})."
+        else:
+            label = 'Waitlisted' if action == 'waitlisted' else 'Enrolled'
+            title = f"Event {label}: {event.title}"
+            staff_body = f"{client_name} {action} for your event '{event.title}' on {time_str}."
+            admin_body = f"{client_name} {action} for '{event.title}' with {instructor_name} on {time_str}."
+
+        notified_ids = set()
+        if instructor and getattr(instructor, 'is_active', True):
+            _emit_activity_notification(
+                tenant_id=tenant.id,
+                recipient_id=instructor.id,
+                event_type='event_enrollment_activity',
+                title=title,
+                body=staff_body,
+                notification_type='BOOKING',
+                priority='NORMAL',
+                entity_id=enrollment.id,
+                extra_payload={**base_payload, 'recipient_role': 'staff'},
+                idempotency_suffix=f"{enrollment.id}:{action}:{stamp}",
+            )
+            notified_ids.add(str(instructor.id))
+
+        for admin_user in get_tenant_admin_recipients(tenant, location=location, exclude_user_ids=notified_ids):
+            _emit_activity_notification(
+                tenant_id=tenant.id,
+                recipient_id=admin_user.id,
+                event_type='event_enrollment_activity',
+                title=title,
+                body=admin_body,
+                notification_type='BOOKING',
+                priority='NORMAL',
+                entity_id=enrollment.id,
+                extra_payload={**base_payload, 'recipient_role': 'admin'},
+                idempotency_suffix=f"{enrollment.id}:{action}:{stamp}",
+            )
+    except Exception as exc:
+        logger.warning("Failed in notify_event_enrollment_activity: %s", exc)
+
+
 def trigger_first_session_feedback_email(booking) -> bool:
     """
     Checks if `booking` is the client's FIRST attended/checked-in session in this gym (`tenant`).
@@ -360,6 +884,28 @@ def cancel_session_bookings_and_refund(session):
             except Exception as e:
                 logger.warning(f"Failed to send cancellation notification for booking {booking.id}: {e}")
 
+        if session.staff and getattr(session.staff, 'is_active', True) and session.tenant_id:
+            class_name = session.template.name if session.template else "Class"
+            time_str = _format_activity_datetime(session.start_at)
+            _emit_activity_notification(
+                tenant_id=session.tenant_id,
+                recipient_id=session.staff.id,
+                event_type='session_cancelled',
+                title=f"Session Cancelled: {class_name}",
+                body=f"Your scheduled session '{class_name}' on {time_str} has been cancelled.",
+                notification_type='CLASS',
+                priority='HIGH',
+                entity_id=session.id,
+                extra_payload={
+                    'entity_type': 'session',
+                    'session_id': str(session.id),
+                    'class_name': class_name,
+                    'class_time': time_str,
+                    'recipient_role': 'staff',
+                },
+                idempotency_suffix=f"staff_cancelled:{session.id}",
+            )
+
 
 @shared_task
 def process_credit_refund_job(session_id):
@@ -383,12 +929,79 @@ def process_credit_refund_job(session_id):
 
 
 def notify_session_rescheduled(session, *, old_start_at=None, old_staff=None, time_changed=False, trainer_changed=False):
-    """
-    Notifies all active booked attendees when a class session's date, time, or instructor is changed.
-    """
     from apps.notifications.services import NotificationService
     from apps.notifications.events import SessionRescheduledEvent
     from .models import Booking
+
+    class_name = session.template.name if (session.template and session.template.name) else "Class"
+    new_time_str = session.start_at.strftime('%A, %b %d at %I:%M %p')
+    old_time_str = old_start_at.strftime('%A, %b %d at %I:%M %p') if old_start_at else ""
+    trainer_name = _resolve_user_display_name(session.staff, default_label="your instructor")
+    old_trainer_name = _resolve_user_display_name(old_staff, default_label="previous instructor") if old_staff else ""
+
+    if session.tenant_id:
+        stamp = f"{session.id}:{session.start_at.isoformat()}:{session.staff_id}"
+        if trainer_changed:
+            if session.staff and getattr(session.staff, 'is_active', True):
+                _emit_activity_notification(
+                    tenant_id=session.tenant_id,
+                    recipient_id=session.staff.id,
+                    event_type='session_rescheduled',
+                    title=f"Session Assigned: {class_name}",
+                    body=f"You have been assigned to lead '{class_name}' on {new_time_str}.",
+                    notification_type='CLASS',
+                    priority='HIGH',
+                    entity_id=session.id,
+                    extra_payload={
+                        'entity_type': 'session',
+                        'session_id': str(session.id),
+                        'class_name': class_name,
+                        'class_time': new_time_str,
+                        'recipient_role': 'staff',
+                    },
+                    idempotency_suffix=f"assigned:{stamp}",
+                )
+            if old_staff and old_staff.id != getattr(session.staff, 'id', None) and getattr(old_staff, 'is_active', True):
+                _emit_activity_notification(
+                    tenant_id=session.tenant_id,
+                    recipient_id=old_staff.id,
+                    event_type='session_rescheduled',
+                    title=f"Session Reassigned: {class_name}",
+                    body=f"Your session '{class_name}' on {new_time_str} has been reassigned to {trainer_name}.",
+                    notification_type='CLASS',
+                    priority='HIGH',
+                    entity_id=session.id,
+                    extra_payload={
+                        'entity_type': 'session',
+                        'session_id': str(session.id),
+                        'class_name': class_name,
+                        'class_time': new_time_str,
+                        'old_staff_name': old_trainer_name,
+                        'new_staff_name': trainer_name,
+                        'recipient_role': 'previous_staff',
+                    },
+                    idempotency_suffix=f"reassigned:{stamp}",
+                )
+        elif time_changed and session.staff and getattr(session.staff, 'is_active', True):
+            _emit_activity_notification(
+                tenant_id=session.tenant_id,
+                recipient_id=session.staff.id,
+                event_type='session_rescheduled',
+                title=f"Session Rescheduled: {class_name}",
+                body=f"Your session '{class_name}' has been moved to {new_time_str}.",
+                notification_type='CLASS',
+                priority='HIGH',
+                entity_id=session.id,
+                extra_payload={
+                    'entity_type': 'session',
+                    'session_id': str(session.id),
+                    'class_name': class_name,
+                    'class_time': new_time_str,
+                    'old_time': old_time_str,
+                    'recipient_role': 'staff',
+                },
+                idempotency_suffix=f"time_changed:{stamp}",
+            )
 
     bookings = Booking.all_objects.filter(
         session=session,
@@ -397,17 +1010,6 @@ def notify_session_rescheduled(session, *, old_start_at=None, old_staff=None, ti
 
     if not bookings.exists():
         return
-
-    class_name = session.template.name if (session.template and session.template.name) else "Class"
-    new_time_str = session.start_at.strftime('%A, %b %d at %I:%M %p')
-    old_time_str = old_start_at.strftime('%A, %b %d at %I:%M %p') if old_start_at else ""
-
-    trainer_name = "your instructor"
-    if session.staff:
-        if hasattr(session.staff, 'profile') and session.staff.profile and session.staff.profile.first_name:
-            trainer_name = session.staff.profile.first_name
-        else:
-            trainer_name = session.staff.email
 
     if time_changed and trainer_changed:
         title = f"Class Rescheduled: {class_name}"
@@ -505,6 +1107,68 @@ def notify_appointment_rescheduled(appointment, *, old_start_at=None, old_provid
     except Exception as e:
         logger.warning(f"Failed to send appointment rescheduled notification for appointment {appointment.id}: {e}")
 
+    if appointment.tenant_id:
+        stamp = f"{appointment.id}:{appointment.start_at.isoformat()}:{appointment.provider_id}"
+        if trainer_changed:
+            if appointment.provider and getattr(appointment.provider, 'is_active', True):
+                _emit_activity_notification(
+                    tenant_id=appointment.tenant_id,
+                    recipient_id=appointment.provider.id,
+                    event_type='appointment_rescheduled',
+                    title="Appointment Assigned",
+                    body=f"You have been assigned a 1-on-1 appointment with {client_name} on {new_time_str}.",
+                    notification_type='APPOINTMENT',
+                    priority='HIGH',
+                    entity_id=appointment.id,
+                    extra_payload={
+                        'entity_type': 'appointment',
+                        'appointment_id': str(appointment.id),
+                        'client_name': client_name,
+                        'appointment_time': new_time_str,
+                        'recipient_role': 'staff',
+                    },
+                    idempotency_suffix=f"assigned:{stamp}",
+                )
+            if old_provider and old_provider.id != getattr(appointment.provider, 'id', None) and getattr(old_provider, 'is_active', True):
+                _emit_activity_notification(
+                    tenant_id=appointment.tenant_id,
+                    recipient_id=old_provider.id,
+                    event_type='appointment_rescheduled',
+                    title="Appointment Reassigned",
+                    body=f"Your appointment with {client_name} on {new_time_str} has been reassigned to {trainer_name}.",
+                    notification_type='APPOINTMENT',
+                    priority='HIGH',
+                    entity_id=appointment.id,
+                    extra_payload={
+                        'entity_type': 'appointment',
+                        'appointment_id': str(appointment.id),
+                        'client_name': client_name,
+                        'appointment_time': new_time_str,
+                        'recipient_role': 'previous_staff',
+                    },
+                    idempotency_suffix=f"reassigned:{stamp}",
+                )
+        elif time_changed and appointment.provider and getattr(appointment.provider, 'is_active', True):
+            _emit_activity_notification(
+                tenant_id=appointment.tenant_id,
+                recipient_id=appointment.provider.id,
+                event_type='appointment_rescheduled',
+                title="Appointment Rescheduled",
+                body=f"Your appointment with {client_name} has been moved to {new_time_str}.",
+                notification_type='APPOINTMENT',
+                priority='HIGH',
+                entity_id=appointment.id,
+                extra_payload={
+                    'entity_type': 'appointment',
+                    'appointment_id': str(appointment.id),
+                    'client_name': client_name,
+                    'appointment_time': new_time_str,
+                    'old_time': old_time_str,
+                    'recipient_role': 'staff',
+                },
+                idempotency_suffix=f"time_changed:{stamp}",
+            )
+
 
 def notify_appointment_cancelled(appointment, *, is_early_cancel=True):
     """
@@ -545,6 +1209,8 @@ def notify_appointment_cancelled(appointment, *, is_early_cancel=True):
     except Exception as e:
         logger.warning(f"Failed to send appointment cancellation notification for appointment {appointment.id}: {e}")
 
+    notify_appointment_booking_activity(appointment, action='cancelled', is_early_cancel=is_early_cancel)
+
 
 @shared_task
 def process_substitute_broadcast_job(substitute_request_id):
@@ -565,12 +1231,13 @@ def process_substitute_broadcast_job(substitute_request_id):
     from apps.core.tenants.context import set_current_tenant, reset_current_tenant
     token = set_current_tenant(sub_req.tenant)
     try:
-        # Eligible staff: Trainers mapped to this location
         eligible_staff = User.objects.filter(
             role__in=[UserRole.TRAINER, UserRole.GYM_MANAGER, UserRole.GYM_OWNER],
             staff_locations__location=location
-        ).exclude(id=sub_req.requested_by_staff.id)
+        ).exclude(id=sub_req.requested_by_staff.id).distinct()
 
+        requester_name = _resolve_user_display_name(sub_req.requested_by_staff, default_label='A trainer')
+        time_str = _format_activity_datetime(session.start_at)
         for staff in eligible_staff:
             from apps.notifications.services import NotificationService
             from apps.notifications.events import NotificationEvent
@@ -580,10 +1247,18 @@ def process_substitute_broadcast_job(substitute_request_id):
                 recipient_id=staff.id,
                 entity_id=sub_req.id,
                 context_data={
-                    'staff_name': staff.profile.first_name if hasattr(staff, 'profile') else staff.email,
+                    'title': f"Substitute Needed: {session.template.name}",
+                    'body': f"{requester_name} requested a substitute for '{session.template.name}' on {time_str} at {location.name}.",
+                    'entity_type': 'substitute_request',
+                    'substitute_request_id': str(sub_req.id),
+                    'session_id': str(session.id),
+                    'staff_name': _resolve_user_display_name(staff, default_label=staff.email),
+                    'requested_by_name': requester_name,
                     'class_name': session.template.name,
-                    'class_time': str(session.start_at),
+                    'class_time': time_str,
                     'room_name': location.name,
+                    'location_id': str(location.id),
+                    'location_name': location.name,
                 }
             ))
             logger.info(f"Substitute notification sent to {staff.email} for request {sub_req.id}")
