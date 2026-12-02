@@ -1612,10 +1612,15 @@ class BookingViewSet(viewsets.ModelViewSet):
         except Exception:
             pass
 
-        # Trigger auto-assignment for unseated/guest bookings
         if booking.status == 'booked' and not booking.spot_id:
             from apps.scheduling.tasks import auto_assign_guest_bookings
             transaction.on_commit(lambda: auto_assign_guest_bookings.delay(str(session.id)))
+
+        Waitlist.all_objects.filter(
+            client=target_client,
+            session=session,
+            status__in=['waiting', 'offered'],
+        ).update(status='converted')
 
         return Response(BookingReadSerializer(booking).data, status=status.HTTP_201_CREATED)
 
@@ -1857,13 +1862,18 @@ class WaitlistViewSet(viewsets.ModelViewSet):
 
     def get_permissions(self):
         user = getattr(self.request, 'user', None)
+        if self.action == 'promote':
+            return [IsOwnerOrManager()]
         if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
             return [IsOwnerOrManager()]
         return [IsAuthenticated()]
 
     def get_queryset(self):
         user = self.request.user
-        qs = Waitlist.objects.select_related('client', 'client__profile', 'session', 'session__template')
+        qs = Waitlist.objects.select_related(
+            'client', 'client__profile', 'session', 'session__template',
+            'session__template__location', 'session__staff', 'session__staff__profile'
+        )
         if user.role == UserRole.CLIENT:
             qs = qs.filter(client=user)
         elif user.role == UserRole.GYM_MANAGER:
@@ -1871,28 +1881,163 @@ class WaitlistViewSet(viewsets.ModelViewSet):
             manager_loc_ids = PermissionService.get_manager_location_ids(user)
             if manager_loc_ids is not None:
                 qs = qs.filter(session__template__location_id__in=manager_loc_ids).distinct()
-        
-        client_id = self.request.query_params.get('client')
+
+        params = self.request.query_params
+        client_id = params.get('client') or params.get('client_id')
         if client_id:
             qs = qs.filter(client_id=client_id)
+        session_id = params.get('session') or params.get('session_id')
+        if session_id:
+            qs = qs.filter(session_id=session_id)
+        status_param = params.get('status')
+        if status_param and status_param.lower() != 'all':
+            qs = qs.filter(status__iexact=status_param)
+        location_id = params.get('location') or params.get('location_id') or params.get('locationId')
+        if location_id:
+            qs = qs.filter(session__template__location_id=location_id)
         return qs
+
+    def _reindex_waitlist(self, session):
+        remaining = list(
+            Waitlist.all_objects.select_for_update()
+            .filter(session=session, status='waiting')
+            .order_by('position', 'created_at')
+        )
+        for idx, item in enumerate(remaining, start=1):
+            if item.position != idx:
+                item.position = idx
+                item.save(update_fields=['position'])
+
+    def _convert_waitlist_to_booking(self, *, waitlist, request, override_capacity=False, bypass_credits=False):
+        session = ClassSession.all_objects.select_for_update().get(id=waitlist.session_id)
+        if session.status != 'scheduled':
+            return Response({"detail": "Session is not scheduled."}, status=status.HTTP_400_BAD_REQUEST)
+
+        target_client = waitlist.client
+        existing_booking = Booking.all_objects.filter(client=target_client, session=session).first()
+        if existing_booking and existing_booking.status in ['booked', 'checked_in', 'attended']:
+            waitlist.status = 'converted'
+            waitlist.save(update_fields=['status'])
+            return Response({"detail": "Client is already booked for this session."}, status=status.HTTP_400_BAD_REQUEST)
+
+        client_session_conflict = Booking.all_objects.filter(
+            client=target_client,
+            session__start_at__lt=session.end_at,
+            session__end_at__gt=session.start_at,
+            status__in=['booked', 'checked_in', 'attended'],
+        ).exclude(session=session).exists()
+        client_appt_conflict = Appointment.all_objects.filter(
+            client=target_client,
+            start_at__lt=session.end_at,
+            end_at__gt=session.start_at,
+            status__in=['scheduled', 'checked_in', 'attended'],
+        ).exists()
+        if client_session_conflict or client_appt_conflict:
+            return Response(
+                {"detail": "Schedule conflict detected: client already has an active booking or appointment during this time slot."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        current_bookings = session.bookings.filter(status__in=['booked', 'checked_in', 'attended']).count()
+        if current_bookings >= session.capacity:
+            if override_capacity:
+                session.capacity = current_bookings + 1
+                session.save(update_fields=['capacity'])
+            else:
+                return Response(
+                    {"detail": "Session is currently at maximum capacity. Pass override_capacity=true to expand capacity and add this client."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        booking_tenant = session.tenant or waitlist.tenant or getattr(request, 'tenant', None) or get_current_tenant()
+        tenant_settings = TenantBookingSettings.get_or_create_for_tenant(booking_tenant)
+        required_credits = 0 if bypass_credits else (tenant_settings.session_booking_credits if tenant_settings else 1)
+
+        package = None
+        if required_credits > 0:
+            package = Package.all_objects.select_for_update().filter(
+                client=target_client,
+                status='active',
+                credits_remaining__gte=required_credits,
+                expires_at__gt=timezone.now(),
+                package_type__location=session.template.location,
+            ).order_by('expires_at').first()
+            if not package:
+                return Response(
+                    {"detail": f"Insufficient credits or no active package found. Requires {required_credits} credit(s)."},
+                    status=status.HTTP_402_PAYMENT_REQUIRED,
+                )
+            package.credits_remaining -= required_credits
+            package.save(update_fields=['credits_remaining'])
+
+        if existing_booking:
+            existing_booking.status = 'booked'
+            existing_booking.credit_source = package
+            existing_booking.credits_used = required_credits
+            existing_booking.cancelled_at = None
+            existing_booking.cancellation_reason = ''
+            existing_booking.save()
+            booking = existing_booking
+        else:
+            booking = Booking.all_objects.create(
+                tenant=booking_tenant,
+                client=target_client,
+                session=session,
+                credit_source=package,
+                credits_used=required_credits,
+                status='booked',
+            )
+
+        waitlist.status = 'converted'
+        waitlist.save(update_fields=['status'])
+        self._reindex_waitlist(session)
+
+        try:
+            from apps.notifications.services import NotificationService
+            from apps.notifications.events import BookingConfirmedEvent
+            NotificationService.handle_event(BookingConfirmedEvent(
+                tenant_id=booking_tenant.id,
+                recipient_id=target_client.id,
+                entity_id=booking.id,
+                context_data={
+                    'client_name': target_client.profile.first_name if hasattr(target_client, 'profile') and target_client.profile else target_client.email,
+                    'class_name': session.template.name,
+                    'class_time': str(session.start_at),
+                    'gym_name': getattr(booking_tenant, 'name', ''),
+                },
+            ))
+        except Exception:
+            pass
+
+        from .tasks import notify_session_booking_activity
+        notify_session_booking_activity(booking, action='booked', actor=request.user)
+
+        return Response(
+            {
+                "detail": "Waitlist client added to session successfully.",
+                "waitlist": WaitlistSerializer(waitlist, context={'request': request}).data,
+                "booking": BookingReadSerializer(booking, context={'request': request}).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
     @transaction.atomic
     def create(self, request, *args, **kwargs):
-        session_id = request.data.get('session')
-        session = get_object_or_404(ClassSession, id=session_id)
+        session_id = request.data.get('session') or request.data.get('session_id')
+        session = get_object_or_404(ClassSession.all_objects.select_for_update(), id=session_id)
+
+        if session.status != 'scheduled':
+            return Response({"detail": "Cannot join waitlist for a session that is not scheduled."}, status=status.HTTP_400_BAD_REQUEST)
 
         if getattr(request.user, 'role', None) == UserRole.GYM_MANAGER:
             from apps.users.permission_service import PermissionService
             if not PermissionService.is_manager_assigned_to_location(request.user, session.template.location_id):
                 return Response({"detail": "You are not assigned to this location."}, status=status.HTTP_403_FORBIDDEN)
 
-        # Determine target waitlist client
         is_staff = request.user.is_staff or request.user.role != UserRole.CLIENT
-
         target_client = request.user
         if is_staff:
-            client_id = request.data.get('client')
+            client_id = request.data.get('client') or request.data.get('client_id')
             if client_id:
                 target_client = get_object_or_404(User, id=client_id)
             else:
@@ -1901,23 +2046,89 @@ class WaitlistViewSet(viewsets.ModelViewSet):
             if request.data.get('client') and str(request.data.get('client')) != str(request.user.id):
                 return Response({"detail": "You cannot add other clients to the waitlist."}, status=status.HTTP_403_FORBIDDEN)
 
-        # Check existing waitlist or booking
-        if Waitlist.objects.filter(client=target_client, session=session, status='waiting').exists():
+        if Booking.all_objects.filter(client=target_client, session=session, status__in=['booked', 'checked_in', 'attended']).exists():
+            return Response({"detail": "Already booked in this session."}, status=status.HTTP_400_BAD_REQUEST)
+
+        current_bookings = session.bookings.filter(status__in=['booked', 'checked_in', 'attended']).count()
+        if current_bookings < session.capacity:
+            return Response(
+                {"detail": "Session still has available spots. Please book directly instead of joining the waitlist."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if Waitlist.all_objects.filter(client=target_client, session=session, status__in=['waiting', 'offered']).exists():
             return Response({"detail": "Already on waitlist."}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Calculate position
-        max_pos = Waitlist.objects.filter(session=session, status='waiting').aggregate(models.Max('position'))['position__max']
+        max_pos = Waitlist.all_objects.filter(session=session, status='waiting').aggregate(models.Max('position'))['position__max']
         next_pos = (max_pos or 0) + 1
+        wl_tenant = session.tenant or getattr(request, 'tenant', None) or getattr(target_client, 'tenant', None)
 
         waitlist = Waitlist.objects.create(
-            tenant=request.tenant,
+            tenant=wl_tenant,
             client=target_client,
             session=session,
             position=next_pos,
-            status='waiting'
+            status='waiting',
         )
 
-        return Response(WaitlistSerializer(waitlist).data, status=status.HTTP_201_CREATED)
+        from .tasks import notify_waitlist_request_activity
+        notify_waitlist_request_activity(waitlist)
+
+        return Response(WaitlistSerializer(waitlist, context={'request': request}).data, status=status.HTTP_201_CREATED)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        waitlist = self.get_object()
+        session = waitlist.session
+        was_offered = waitlist.status == 'offered'
+        waitlist.delete()
+        self._reindex_waitlist(session)
+        if was_offered:
+            from .tasks import process_waitlist_promotion_job
+            transaction.on_commit(lambda sid=str(session.id): process_waitlist_promotion_job.delay(sid))
+        return Response({"detail": "Removed from waitlist successfully."}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='leave')
+    def leave(self, request, pk=None):
+        return self.destroy(request, pk=pk)
+
+    @action(detail=True, methods=['post'], url_path='promote', permission_classes=[IsOwnerOrManager])
+    @transaction.atomic
+    def promote(self, request, pk=None):
+        waitlist = get_object_or_404(Waitlist.all_objects.select_for_update(), id=pk)
+        if getattr(request.user, 'role', None) == UserRole.GYM_MANAGER:
+            from apps.users.permission_service import PermissionService
+            if not PermissionService.is_manager_assigned_to_location(request.user, waitlist.session.template.location_id):
+                return Response({"detail": "You are not assigned to this location."}, status=status.HTTP_403_FORBIDDEN)
+        if waitlist.status not in ('waiting', 'offered'):
+            return Response({"detail": f"Cannot promote waitlist entry with status '{waitlist.status}'."}, status=status.HTTP_400_BAD_REQUEST)
+        override_capacity = str(request.data.get('override_capacity', False)).lower() in ('true', '1', 'yes')
+        bypass_credits = str(request.data.get('bypass_credits', False)).lower() in ('true', '1', 'yes')
+        return self._convert_waitlist_to_booking(
+            waitlist=waitlist,
+            request=request,
+            override_capacity=override_capacity,
+            bypass_credits=bypass_credits,
+        )
+
+    @action(detail=True, methods=['post'], url_path='accept')
+    @transaction.atomic
+    def accept(self, request, pk=None):
+        waitlist = self.get_object()
+        if request.user.role == UserRole.CLIENT and waitlist.client_id != request.user.id:
+            return Response({"detail": "You can only accept your own waitlist offer."}, status=status.HTTP_403_FORBIDDEN)
+        if waitlist.status != 'offered':
+            return Response({"detail": "This waitlist entry does not have an active offer to accept."}, status=status.HTTP_400_BAD_REQUEST)
+        if waitlist.expires_at and waitlist.expires_at <= timezone.now():
+            waitlist.status = 'expired'
+            waitlist.save(update_fields=['status'])
+            return Response({"detail": "This waitlist offer has expired."}, status=status.HTTP_400_BAD_REQUEST)
+        return self._convert_waitlist_to_booking(
+            waitlist=waitlist,
+            request=request,
+            override_capacity=False,
+            bypass_credits=False,
+        )
 
 
 class AppointmentViewSet(viewsets.ModelViewSet):

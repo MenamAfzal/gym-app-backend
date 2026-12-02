@@ -289,6 +289,7 @@ class ClassSessionSerializer(serializers.ModelSerializer):
     waitlist_count = serializers.SerializerMethodField()
     bookings = serializers.SerializerMethodField()
     user_booking_status = serializers.SerializerMethodField()
+    user_waitlist_id = serializers.SerializerMethodField()
 
     blocked_spots = serializers.JSONField(required=False, default=list)
     end_at = serializers.DateTimeField(required=False, allow_null=True)
@@ -302,13 +303,13 @@ class ClassSessionSerializer(serializers.ModelSerializer):
             'layout', 'layout_name', 'layout_version', 'blocked_spots',
             'staff', 'staff_name', 'staff_email', 'staff_image',
             'start_at', 'end_at', 'capacity', 'status', 'is_full',
-            'booked_count', 'waitlist_count', 'bookings', 'user_booking_status',
+            'booked_count', 'waitlist_count', 'bookings', 'user_booking_status', 'user_waitlist_id',
             'created_at'
         ]
         read_only_fields = [
             'id', 'template_name', 'description', 'duration_min', 'category', 'intensity',
             'location_id', 'location_name', 'room_name', 'layout_name', 'staff_name', 'staff_email', 'staff_image',
-            'is_full', 'booked_count', 'waitlist_count', 'bookings', 'user_booking_status',
+            'is_full', 'booked_count', 'waitlist_count', 'bookings', 'user_booking_status', 'user_waitlist_id',
             'created_at'
         ]
 
@@ -375,8 +376,9 @@ class ClassSessionSerializer(serializers.ModelSerializer):
         return 0
 
     def get_waitlist_count(self, obj):
-        if hasattr(obj, 'waitlist_entries'):
-            return obj.waitlist_entries.filter(status='waiting').count()
+        waitlist_qs = getattr(obj, 'waitlists', None) or getattr(obj, 'waitlist_entries', None)
+        if waitlist_qs is not None:
+            return waitlist_qs.filter(status__in=['waiting', 'offered']).count()
         return 0
 
     def get_bookings(self, obj):
@@ -413,8 +415,20 @@ class ClassSessionSerializer(serializers.ModelSerializer):
                 if user_booking:
                     return user_booking.status
             waitlist_qs = getattr(obj, 'waitlists', None) or getattr(obj, 'waitlist_entries', None)
-            if waitlist_qs and waitlist_qs.filter(client=request.user, status='waiting').exists():
-                return "waitlist"
+            if waitlist_qs is not None:
+                wl = waitlist_qs.filter(client=request.user, status__in=['waiting', 'offered']).first()
+                if wl:
+                    return 'waitlist_offered' if wl.status == 'offered' else 'waitlist'
+        return None
+
+    def get_user_waitlist_id(self, obj):
+        request = self.context.get('request')
+        if request and request.user and request.user.is_authenticated:
+            waitlist_qs = getattr(obj, 'waitlists', None) or getattr(obj, 'waitlist_entries', None)
+            if waitlist_qs is not None:
+                wl = waitlist_qs.filter(client=request.user, status__in=['waiting', 'offered']).first()
+                if wl:
+                    return str(wl.id)
         return None
 
     def validate(self, data):
@@ -999,12 +1013,51 @@ class AppointmentSerializer(serializers.ModelSerializer):
 
 class WaitlistSerializer(serializers.ModelSerializer):
     client_email = serializers.CharField(source='client.email', read_only=True)
+    client_name = serializers.SerializerMethodField()
+    client_image = serializers.SerializerMethodField()
     session_title = serializers.CharField(source='session.template.name', read_only=True)
+    session_start_at = serializers.DateTimeField(source='session.start_at', read_only=True)
+    session_end_at = serializers.DateTimeField(source='session.end_at', read_only=True)
+    location_id = serializers.UUIDField(source='session.template.location_id', read_only=True)
+    location_name = serializers.CharField(source='session.template.location.name', read_only=True)
+    staff_name = serializers.SerializerMethodField()
+    session_capacity = serializers.IntegerField(source='session.capacity', read_only=True)
+    session_booked_count = serializers.SerializerMethodField()
 
     class Meta:
         model = Waitlist
-        fields = ['id', 'client', 'client_email', 'session', 'session_title', 'position', 'status', 'offered_at', 'expires_at', 'created_at']
-        read_only_fields = ['id', 'client_email', 'session_title', 'position', 'created_at']
+        fields = [
+            'id', 'client', 'client_email', 'client_name', 'client_image',
+            'session', 'session_title', 'session_start_at', 'session_end_at',
+            'location_id', 'location_name', 'staff_name', 'session_capacity', 'session_booked_count',
+            'position', 'status', 'offered_at', 'expires_at', 'created_at',
+        ]
+        read_only_fields = [
+            'id', 'client_email', 'client_name', 'client_image',
+            'session_title', 'session_start_at', 'session_end_at',
+            'location_id', 'location_name', 'staff_name', 'session_capacity', 'session_booked_count',
+            'position', 'created_at',
+        ]
+
+    def get_client_name(self, obj):
+        return _format_user_name(obj.client)
+
+    def get_client_image(self, obj):
+        profile = getattr(obj.client, 'profile', None) if obj.client else None
+        if profile and getattr(profile, 'profile_image', None) and hasattr(profile.profile_image, 'url'):
+            request = self.context.get('request')
+            return request.build_absolute_uri(profile.profile_image.url) if request else profile.profile_image.url
+        return None
+
+    def get_staff_name(self, obj):
+        session = getattr(obj, 'session', None)
+        return _format_user_name(session.staff) if session and session.staff else ""
+
+    def get_session_booked_count(self, obj):
+        session = getattr(obj, 'session', None)
+        if session and hasattr(session, 'bookings'):
+            return session.bookings.filter(status__in=['booked', 'checked_in', 'attended']).count()
+        return 0
 
 
 class SubstituteRequestSerializer(serializers.ModelSerializer):

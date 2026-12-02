@@ -603,6 +603,14 @@ class NotificationService:
                 DeliveryPolicy.PUSH_ONLY,
                 True,
             ),
+            'waitlist_request_created': (
+                'New Waitlist Request',
+                'A client has joined the waitlist for a full session.',
+                NotificationPriority.NORMAL,
+                NotificationType.WAITLIST,
+                DeliveryPolicy.PUSH_ONLY,
+                False,
+            ),
         }
 
         return DEFAULTS.get(

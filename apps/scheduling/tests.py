@@ -3629,6 +3629,158 @@ class CrossMidnightStaffAvailabilityTests(TestCase):
         )
         self.assertEqual(res_self_del.status_code, 204)
 
+    @patch('apps.notifications.tasks.deliver_inbox_task.delay')
+    @patch('apps.scheduling.tasks.process_waitlist_promotion_job.delay')
+    def test_client_waitlist_join_leave_admin_promote_and_auto_offer_accept(self, mock_wl_delay, mock_deliver):
+        from datetime import timezone as dt_timezone
+        from apps.notifications.models import NotificationInbox
+        from apps.scheduling.models import PackageType, Package, Waitlist
+        from apps.scheduling.tasks import process_waitlist_promotion_job
+
+        client2 = User.objects.create_user(
+            email="client2@bostongym.com", password="password123", role=UserRole.CLIENT, tenant=self.tenant
+        )
+        client3 = User.objects.create_user(
+            email="client3@bostongym.com", password="password123", role=UserRole.CLIENT, tenant=self.tenant
+        )
+        pkg_type = PackageType.objects.create(
+            tenant=self.tenant, location=self.loc_boston, name="10-Pack", credit_count=10, price=100.00, validity_days=60
+        )
+        for c in (self.client1, client2, client3):
+            Package.objects.create(
+                tenant=self.tenant, client=c, package_type=pkg_type,
+                status='active', credits_remaining=10, expires_at=timezone.now() + timedelta(days=30)
+            )
+
+        target_date = (timezone.now() + timedelta(days=5)).date()
+        sess_start = timezone.make_aware(datetime.combine(target_date, time(11, 0)), dt_timezone.utc)
+        template = ClassTemplate.objects.create(
+            tenant=self.tenant, location=self.loc_boston, name="Full Capacity Spin", duration_min=60, default_capacity=1
+        )
+        session = ClassSession.objects.create(
+            tenant=self.tenant, template=template, staff=self.trainer1,
+            start_at=sess_start, end_at=sess_start + timedelta(hours=1), capacity=1, status='scheduled'
+        )
+
+        self.client.force_authenticate(user=client2)
+        res_not_full = self.client.post(
+            '/api/v1/scheduling/waitlist/',
+            {"session": str(session.id)},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_not_full.status_code, 400)
+
+        self.client.force_authenticate(user=self.client1)
+        res_b1 = self.client.post(
+            '/api/v1/scheduling/bookings/',
+            {"session": str(session.id)},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_b1.status_code, 201)
+        booking1_id = res_b1.data['id']
+
+        self.client.force_authenticate(user=client2)
+        res_wl2 = self.client.post(
+            '/api/v1/scheduling/waitlist/',
+            {"session": str(session.id)},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_wl2.status_code, 201)
+        self.assertEqual(res_wl2.data['position'], 1)
+        wl2_id = res_wl2.data['id']
+
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=self.owner,
+                action_payload__activity_type='waitlist_request_created',
+                action_payload__waitlist_id=wl2_id,
+            ).exists()
+        )
+
+        res_sess_c2 = self.client.get(
+            f'/api/v1/scheduling/sessions/{session.id}/',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_sess_c2.status_code, 200)
+        self.assertEqual(res_sess_c2.data['waitlist_count'], 1)
+        self.assertEqual(res_sess_c2.data['user_booking_status'], 'waitlist')
+        self.assertEqual(res_sess_c2.data['user_waitlist_id'], wl2_id)
+
+        self.client.force_authenticate(user=client3)
+        res_wl3 = self.client.post(
+            '/api/v1/scheduling/waitlist/',
+            {"session": str(session.id)},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_wl3.status_code, 201)
+        self.assertEqual(res_wl3.data['position'], 2)
+        wl3_id = res_wl3.data['id']
+
+        self.client.force_authenticate(user=client2)
+        res_leave = self.client.delete(
+            f'/api/v1/scheduling/waitlist/{wl2_id}/',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_leave.status_code, 200)
+        self.assertFalse(Waitlist.all_objects.filter(id=wl2_id).exists())
+        self.assertEqual(Waitlist.all_objects.get(id=wl3_id).position, 1)
+
+        self.client.force_authenticate(user=self.owner)
+        res_admin_list = self.client.get(
+            f'/api/v1/scheduling/waitlist/?session={session.id}&status=waiting',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_admin_list.status_code, 200)
+        wl_items = res_admin_list.data['results'] if isinstance(res_admin_list.data, dict) else res_admin_list.data
+        self.assertEqual(len(wl_items), 1)
+        self.assertEqual(wl_items[0]['id'], wl3_id)
+
+        res_promote = self.client.post(
+            f'/api/v1/scheduling/waitlist/{wl3_id}/promote/',
+            {"override_capacity": True},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_promote.status_code, 201)
+        self.assertEqual(Waitlist.all_objects.get(id=wl3_id).status, 'converted')
+        self.assertTrue(Booking.all_objects.filter(client=client3, session=session, status='booked').exists())
+
+        self.client.force_authenticate(user=client2)
+        res_wl2_again = self.client.post(
+            '/api/v1/scheduling/waitlist/',
+            {"session": str(session.id)},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_wl2_again.status_code, 201)
+        wl2_again_id = res_wl2_again.data['id']
+
+        self.client.force_authenticate(user=self.client1)
+        res_cancel = self.client.delete(
+            f'/api/v1/scheduling/bookings/{booking1_id}/',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_cancel.status_code, 200)
+
+        process_waitlist_promotion_job(str(session.id))
+        wl2_obj = Waitlist.all_objects.get(id=wl2_again_id)
+        self.assertEqual(wl2_obj.status, 'offered')
+
+        self.client.force_authenticate(user=client2)
+        res_accept = self.client.post(
+            f'/api/v1/scheduling/waitlist/{wl2_again_id}/accept/',
+            {},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_accept.status_code, 201)
+        self.assertEqual(Waitlist.all_objects.get(id=wl2_again_id).status, 'converted')
+        self.assertTrue(Booking.all_objects.filter(client=client2, session=session, status='booked').exists())
+
 
 
 

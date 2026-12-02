@@ -710,6 +710,57 @@ def notify_event_session_substitute(event_session, *, old_instructor=None, new_i
         logger.warning("Failed in notify_event_session_substitute: %s", exc)
 
 
+def notify_waitlist_request_activity(waitlist) -> None:
+    try:
+        session = getattr(waitlist, 'session', None)
+        tenant = getattr(waitlist, 'tenant', None) or getattr(session, 'tenant', None)
+        client = getattr(waitlist, 'client', None)
+        if not session or not tenant or not client:
+            return
+
+        template = getattr(session, 'template', None)
+        location = getattr(template, 'location', None)
+        class_name = getattr(template, 'name', None) or 'Class Session'
+        location_name = getattr(location, 'name', None) or ''
+        client_name = _resolve_user_display_name(client, default_label='A client')
+        time_str = _format_activity_datetime(getattr(session, 'start_at', None))
+        stamp = timezone.now().isoformat()
+
+        base_payload = {
+            'entity_type': 'waitlist',
+            'waitlist_id': str(waitlist.id),
+            'session_id': str(session.id),
+            'class_name': class_name,
+            'class_time': time_str,
+            'start_at': session.start_at.isoformat() if getattr(session, 'start_at', None) else '',
+            'client_id': str(client.id),
+            'client_name': client_name,
+            'position': waitlist.position,
+            'status': waitlist.status,
+            'location_id': str(location.id) if location else None,
+            'location_name': location_name,
+        }
+
+        title = f"New Waitlist Request: {class_name}"
+        body = f"{client_name} joined the waitlist (#{waitlist.position}) for '{class_name}' on {time_str}. Review to add manually or allow automatic promotion."
+
+        for admin_user in get_tenant_admin_recipients(tenant, location=location):
+            _emit_activity_notification(
+                tenant_id=tenant.id,
+                recipient_id=admin_user.id,
+                event_type='waitlist_request_created',
+                title=title,
+                body=body,
+                notification_type='WAITLIST',
+                priority='NORMAL',
+                entity_id=waitlist.id,
+                extra_payload={**base_payload, 'recipient_role': 'admin'},
+                idempotency_suffix=f"waitlist_req:{waitlist.id}:{stamp}",
+            )
+    except Exception as exc:
+        logger.warning("Failed in notify_waitlist_request_activity: %s", exc)
+
+
 def trigger_first_session_feedback_email(booking) -> bool:
     """
     Checks if `booking` is the client's FIRST attended/checked-in session in this gym (`tenant`).
