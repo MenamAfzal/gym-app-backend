@@ -1640,3 +1640,73 @@ class ReferralJoinLandingView(APIView):
         from django.http import HttpResponse
         return HttpResponse(html_content, content_type="text/html; charset=utf-8")
 
+
+class ClientChallengeViewSet(viewsets.ViewSet):
+    permission_classes = [IsAuthenticated, IsRewardClient]
+
+    def _get_queryset(self, request):
+        from django.db.models import Case, IntegerField, Prefetch, When
+        from django.utils import timezone
+        from apps.rewards.models import ProgramStatus, ProgramType, RuleStatus
+
+        tenant = get_request_tenant(request)
+        now = timezone.now()
+        include_expired = request.query_params.get('include_expired', '').lower() in ('true', '1', 'yes')
+        program_type = request.query_params.get('program_type')
+        search = (request.query_params.get('search') or '').strip()
+
+        active_rules_qs = RewardRule.all_objects.filter(
+            tenant=tenant,
+            status=RuleStatus.ACTIVE,
+        ).order_by('-priority', '-created_at')
+
+        qs = (
+            RewardProgram.all_objects.filter(
+                tenant=tenant,
+                status=ProgramStatus.ACTIVE,
+                rules__status=RuleStatus.ACTIVE,
+            )
+            .distinct()
+            .prefetch_related(Prefetch('rules', queryset=active_rules_qs))
+        )
+
+        if not include_expired:
+            qs = qs.filter(Q(end_date__isnull=True) | Q(end_date__gte=now))
+
+        if program_type:
+            qs = qs.filter(program_type=program_type)
+
+        if search:
+            qs = qs.filter(Q(name__icontains=search) | Q(description__icontains=search))
+
+        return qs.annotate(
+            is_challenge_type=Case(
+                When(program_type=ProgramType.CHALLENGE, then=0),
+                default=1,
+                output_field=IntegerField(),
+            )
+        ).order_by('is_challenge_type', 'end_date', '-created_at')
+
+    def list(self, request):
+        from apps.rewards.challenge_service import serialize_client_challenges
+
+        tenant = get_request_tenant(request)
+        programs = self._get_queryset(request)
+        data = serialize_client_challenges(programs, request.user, tenant, request=request)
+        return Response({
+            'count': len(data),
+            'challenges': data,
+            'results': data,
+        })
+
+    def retrieve(self, request, pk=None):
+        from apps.rewards.challenge_service import serialize_client_challenges
+
+        tenant = get_request_tenant(request)
+        program = self._get_queryset(request).filter(pk=pk).first()
+        if not program:
+            return Response({'detail': 'Challenge not found.'}, status=status.HTTP_404_NOT_FOUND)
+        data = serialize_client_challenges([program], request.user, tenant, request=request)
+        return Response(data[0])
+
+

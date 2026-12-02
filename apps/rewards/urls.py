@@ -11,7 +11,8 @@ from apps.rewards.views import (
     AdminRewardRuleVersionViewSet,
     ClientRewardWalletView, ClientRewardLedgerView, ClientBadgeView,
     ClientStreakView, ClientRewardStoreViewSet, ClientRedemptionViewSet,
-    ClientReferralView, ReferralResolveView, ReferralJoinLandingView
+    ClientReferralView, ReferralResolveView, ReferralJoinLandingView,
+    ClientChallengeViewSet,
 )
 
 router_admin = DefaultRouter()
@@ -28,6 +29,7 @@ router_admin.register(r'transactions', AdminRewardTransactionViewSet, basename='
 router_client = DefaultRouter()
 router_client.register(r'store', ClientRewardStoreViewSet, basename='client-reward-store')
 router_client.register(r'redemptions', ClientRedemptionViewSet, basename='client-reward-redemptions')
+router_client.register(r'challenges', ClientChallengeViewSet, basename='client-reward-challenges')
 
 urlpatterns = [
     # Admin Endpoints
