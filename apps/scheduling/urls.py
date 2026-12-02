@@ -8,7 +8,7 @@ from .views import (
     PackageViewSet, ReportsView, StaffAssignmentViewSet, ViewAllClientsAPIView,
     FacilityAccessViewSet, UpdateBookingAttributesAPIView,
     ClientBookingPreferenceView, EventViewSet, EventEnrollmentViewSet,
-    TenantBookingSettingsView
+    TenantBookingSettingsView, FreeCreditGrantViewSet
 )
 
 router = DefaultRouter()
@@ -31,6 +31,7 @@ router.register(r'waitlist', WaitlistViewSet, basename='waitlist')
 router.register(r'substitute-requests', SubstituteRequestViewSet, basename='substitute-request')
 router.register(r'package-types', PackageTypeViewSet, basename='package-type')
 router.register(r'packages', PackageViewSet, basename='package')
+router.register(r'free-credits', FreeCreditGrantViewSet, basename='free-credit')
 router.register(r'staff-assignments', StaffAssignmentViewSet, basename='staff-assignment')
 router.register(r'facility-access', FacilityAccessViewSet, basename='facility-access')
 

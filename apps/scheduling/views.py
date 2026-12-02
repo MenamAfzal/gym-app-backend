@@ -20,7 +20,7 @@ from .models import (
     RecurrenceRule, ClassSession, Booking, Appointment, Waitlist,
     SubstituteRequest, PackageType, Package, Payment, CancellationPolicy,
     StaffClientAssignment, Event, EventSession, EventEnrollment,
-    TenantBookingSettings
+    TenantBookingSettings, FreeCreditGrant
 )
 from .serializers import (
     LocationSerializer, RoomSerializer, SpotTypeSerializer, RoomLayoutSerializer,
@@ -33,11 +33,11 @@ from .serializers import (
     StaffAssignClientSerializer,
     EventListSerializer, EventDetailSerializer, EventCreateUpdateSerializer,
     EventSessionSerializer, EventEnrollmentSerializer, EventEnrollRequestSerializer, EventRosterSerializer,
-    TenantBookingSettingsSerializer
+    TenantBookingSettingsSerializer, FreeCreditGrantSerializer, FreeCreditGrantCreateSerializer
 )
 from .services import (
     create_layout, update_layout, change_booking_spot, SpotUnavailableError,
-    check_staff_availability_conflict,
+    check_staff_availability_conflict, deduct_free_credit_grant, refund_free_credit_grant,
 )
 from .event_services import (
     enroll_client, cancel_enrollment, check_in_attendee, cancel_event,
@@ -1477,33 +1477,41 @@ class BookingViewSet(viewsets.ModelViewSet):
         tenant_settings = TenantBookingSettings.get_or_create_for_tenant(booking_tenant)
         required_credits = tenant_settings.session_booking_credits if tenant_settings else 1
 
-        package = Package.all_objects.select_for_update().filter(
+        free_grant = deduct_free_credit_grant(
             client=target_client,
-            status='active',
-            credits_remaining__gte=required_credits,
-            expires_at__gt=timezone.now(),
-            package_type__location=session.template.location
-        ).first()
-
-        if not package:
-            has_other_packages = Package.all_objects.filter(
+            category='sessions',
+            required_credits=required_credits,
+            location=session.template.location,
+        )
+        package = None
+        if not free_grant:
+            package = Package.all_objects.select_for_update().filter(
                 client=target_client,
                 status='active',
                 credits_remaining__gte=required_credits,
-                expires_at__gt=timezone.now()
-            ).exists()
-            if has_other_packages:
-                return Response(
-                    {"detail": "Your purchased package is not valid for this location."},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-            return Response(
-                {"detail": f"Insufficient credits or no active package found. Booking a session requires {required_credits} credit(s)."},
-                status=status.HTTP_402_PAYMENT_REQUIRED
-            )
+                expires_at__gt=timezone.now(),
+                package_type__location=session.template.location
+            ).first()
 
-        package.credits_remaining -= required_credits
-        package.save()
+            if not package:
+                has_other_packages = Package.all_objects.filter(
+                    client=target_client,
+                    status='active',
+                    credits_remaining__gte=required_credits,
+                    expires_at__gt=timezone.now()
+                ).exists()
+                if has_other_packages:
+                    return Response(
+                        {"detail": "Your purchased package is not valid for this location."},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+                return Response(
+                    {"detail": f"Insufficient credits or no active package found. Booking a session requires {required_credits} credit(s)."},
+                    status=status.HTTP_402_PAYMENT_REQUIRED
+                )
+
+            package.credits_remaining -= required_credits
+            package.save()
 
         is_guest = serializer.validated_data.get('is_guest', False)
 
@@ -1517,6 +1525,7 @@ class BookingViewSet(viewsets.ModelViewSet):
         if existing_booking:
             existing_booking.status = 'booked'
             existing_booking.credit_source = package
+            existing_booking.free_credit_grant = free_grant
             existing_booking.credits_used = required_credits
             existing_booking.spot = spot
             existing_booking.is_guest = is_guest
@@ -1534,6 +1543,7 @@ class BookingViewSet(viewsets.ModelViewSet):
                 spot=spot,
                 is_guest=is_guest,
                 credit_source=package,
+                free_credit_grant=free_grant,
                 credits_used=required_credits,
                 status='booked',
                 join_mode=final_join_mode,
@@ -1661,7 +1671,9 @@ class BookingViewSet(viewsets.ModelViewSet):
         booking.save()
 
         if is_early_cancel:
-            if booking.credit_source:
+            if booking.free_credit_grant_id:
+                refund_free_credit_grant(booking.free_credit_grant_id, booking.credits_used)
+            elif booking.credit_source:
                 pkg = Package.objects.select_for_update().filter(id=booking.credit_source.id).first()
                 if pkg:
                     pkg.credits_remaining += booking.credits_used
@@ -1954,25 +1966,34 @@ class WaitlistViewSet(viewsets.ModelViewSet):
         required_credits = 0 if bypass_credits else (tenant_settings.session_booking_credits if tenant_settings else 1)
 
         package = None
+        free_grant = None
         if required_credits > 0:
-            package = Package.all_objects.select_for_update().filter(
+            free_grant = deduct_free_credit_grant(
                 client=target_client,
-                status='active',
-                credits_remaining__gte=required_credits,
-                expires_at__gt=timezone.now(),
-                package_type__location=session.template.location,
-            ).order_by('expires_at').first()
-            if not package:
-                return Response(
-                    {"detail": f"Insufficient credits or no active package found. Requires {required_credits} credit(s)."},
-                    status=status.HTTP_402_PAYMENT_REQUIRED,
-                )
-            package.credits_remaining -= required_credits
-            package.save(update_fields=['credits_remaining'])
+                category='sessions',
+                required_credits=required_credits,
+                location=session.template.location,
+            )
+            if not free_grant:
+                package = Package.all_objects.select_for_update().filter(
+                    client=target_client,
+                    status='active',
+                    credits_remaining__gte=required_credits,
+                    expires_at__gt=timezone.now(),
+                    package_type__location=session.template.location,
+                ).order_by('expires_at').first()
+                if not package:
+                    return Response(
+                        {"detail": f"Insufficient credits or no active package found. Requires {required_credits} credit(s)."},
+                        status=status.HTTP_402_PAYMENT_REQUIRED,
+                    )
+                package.credits_remaining -= required_credits
+                package.save(update_fields=['credits_remaining'])
 
         if existing_booking:
             existing_booking.status = 'booked'
             existing_booking.credit_source = package
+            existing_booking.free_credit_grant = free_grant
             existing_booking.credits_used = required_credits
             existing_booking.cancelled_at = None
             existing_booking.cancellation_reason = ''
@@ -1984,6 +2005,7 @@ class WaitlistViewSet(viewsets.ModelViewSet):
                 client=target_client,
                 session=session,
                 credit_source=package,
+                free_credit_grant=free_grant,
                 credits_used=required_credits,
                 status='booked',
             )
@@ -2399,33 +2421,41 @@ class AppointmentViewSet(viewsets.ModelViewSet):
         tenant_settings = TenantBookingSettings.get_or_create_for_tenant(appt_tenant)
         required_credits = tenant_settings.appointment_booking_credits if tenant_settings else 1
 
-        package = Package.all_objects.select_for_update().filter(
+        free_grant = deduct_free_credit_grant(
             client=target_client,
-            status='active',
-            credits_remaining__gte=required_credits,
-            expires_at__gt=timezone.now(),
-            package_type__location=location
-        ).first()
-
-        if not package:
-            has_other_packages = Package.all_objects.filter(
+            category='appointments',
+            required_credits=required_credits,
+            location=location,
+        )
+        package = None
+        if not free_grant:
+            package = Package.all_objects.select_for_update().filter(
                 client=target_client,
                 status='active',
                 credits_remaining__gte=required_credits,
-                expires_at__gt=timezone.now()
-            ).exists()
-            if has_other_packages:
-                return Response(
-                    {"detail": "Your purchased package is not valid for this location."},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-            return Response(
-                {"detail": f"Insufficient credits or no active package found. Booking an appointment requires {required_credits} credit(s)."},
-                status=status.HTTP_402_PAYMENT_REQUIRED
-            )
+                expires_at__gt=timezone.now(),
+                package_type__location=location
+            ).first()
 
-        package.credits_remaining -= required_credits
-        package.save()
+            if not package:
+                has_other_packages = Package.all_objects.filter(
+                    client=target_client,
+                    status='active',
+                    credits_remaining__gte=required_credits,
+                    expires_at__gt=timezone.now()
+                ).exists()
+                if has_other_packages:
+                    return Response(
+                        {"detail": "Your purchased package is not valid for this location."},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+                return Response(
+                    {"detail": f"Insufficient credits or no active package found. Booking an appointment requires {required_credits} credit(s)."},
+                    status=status.HTTP_402_PAYMENT_REQUIRED
+                )
+
+            package.credits_remaining -= required_credits
+            package.save()
 
         appointment = Appointment.objects.create(
             tenant=appt_tenant,
@@ -2436,6 +2466,7 @@ class AppointmentViewSet(viewsets.ModelViewSet):
             start_at=start_at,
             end_at=end_at,
             credit_source=package,
+            free_credit_grant=free_grant,
             credits_used=required_credits,
             status='scheduled'
         )
@@ -2465,11 +2496,14 @@ class AppointmentViewSet(viewsets.ModelViewSet):
         appointment.status = 'cancelled'
         appointment.save()
 
-        if is_early_cancel and appointment.credit_source:
-            pkg = Package.all_objects.select_for_update().filter(id=appointment.credit_source.id).first()
-            if pkg:
-                pkg.credits_remaining += appointment.credits_used
-                pkg.save()
+        if is_early_cancel:
+            if appointment.free_credit_grant_id:
+                refund_free_credit_grant(appointment.free_credit_grant_id, appointment.credits_used)
+            elif appointment.credit_source:
+                pkg = Package.all_objects.select_for_update().filter(id=appointment.credit_source.id).first()
+                if pkg:
+                    pkg.credits_remaining += appointment.credits_used
+                    pkg.save()
 
         from .tasks import notify_appointment_cancelled
         notify_appointment_cancelled(appointment, is_early_cancel=is_early_cancel)
@@ -3822,5 +3856,129 @@ class EventEnrollmentViewSet(viewsets.ReadOnlyModelViewSet):
             "message": "Enrollment successfully cancelled.",
             "enrollment": EventEnrollmentSerializer(cancelled, context={'request': request}).data
         })
+
+
+class FreeCreditGrantViewSet(viewsets.ModelViewSet):
+    queryset = FreeCreditGrant.all_objects.all()
+    serializer_class = FreeCreditGrantSerializer
+    permission_classes = [IsAuthenticated]
+    pagination_class = StandardResultsSetPagination
+
+    def get_permissions(self):
+        if self.action in ['create', 'grant', 'update', 'partial_update', 'destroy']:
+            return [IsOwnerOrManager()]
+        return [IsAuthenticated()]
+
+    def get_queryset(self):
+        user = self.request.user
+        tenant = getattr(self.request, 'tenant', None) or getattr(user, 'tenant', None)
+        qs = FreeCreditGrant.all_objects.select_related('client', 'client__profile', 'location', 'granted_by')
+        if tenant:
+            qs = qs.filter(tenant=tenant)
+
+        if getattr(user, 'role', None) == UserRole.CLIENT:
+            qs = qs.filter(client=user)
+        elif getattr(user, 'role', None) == UserRole.GYM_MANAGER:
+            manager_loc_ids = PermissionService.get_manager_location_ids(user)
+            if manager_loc_ids is not None:
+                qs = qs.filter(Q(location_id__in=manager_loc_ids) | Q(location__isnull=True))
+
+        params = self.request.query_params
+        client_id = params.get('client') or params.get('client_id')
+        if client_id and getattr(user, 'role', None) != UserRole.CLIENT:
+            qs = qs.filter(client_id=client_id)
+        location_id = params.get('location') or params.get('location_id') or params.get('locationId')
+        if location_id:
+            qs = qs.filter(Q(location_id=location_id) | Q(location__isnull=True))
+        active_only = str(params.get('active_only', '')).strip().lower()
+        if active_only in ('true', '1', 'yes'):
+            qs = qs.filter(is_active=True, credits_remaining__gt=0, expires_at__gt=timezone.now())
+        category = params.get('category')
+        if category:
+            cat_key = str(category).strip().lower()
+            matching_ids = [g.id for g in qs if g.supports_category(cat_key)]
+            qs = qs.filter(id__in=matching_ids)
+        return qs
+
+    @transaction.atomic
+    def create(self, request, *args, **kwargs):
+        serializer = FreeCreditGrantCreateSerializer(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        validated = serializer.validated_data
+
+        client = validated['client']
+        default_location = validated.get('location')
+        tenant = getattr(request, 'tenant', None) or getattr(request.user, 'tenant', None) or getattr(client, 'tenant', None)
+        manager_loc_ids = PermissionService.get_manager_location_ids(request.user)
+
+        created_grants = []
+        for item in validated['grants']:
+            loc = item.get('location', default_location)
+            if manager_loc_ids is not None and loc and loc.id not in manager_loc_ids:
+                return Response(
+                    {"detail": "You do not have permission to grant free credits for this location."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            grant = FreeCreditGrant.objects.create(
+                tenant=tenant,
+                client=client,
+                location=loc,
+                granted_by=request.user,
+                categories=item['categories'],
+                credits_granted=item['credits'],
+                credits_remaining=item['credits'],
+                validity_days=item['validity_days'],
+                expires_at=item['expires_at'],
+                limitations=item.get('limitations', ''),
+                is_active=True,
+            )
+            created_grants.append(grant)
+
+        from .tasks import notify_free_credits_granted
+        notify_free_credits_granted(created_grants, client=client, tenant=tenant, granted_by=request.user)
+
+        serialized = FreeCreditGrantSerializer(created_grants, many=True, context={'request': request}).data
+        return Response(
+            {
+                "detail": f"Granted {len(created_grants)} free credit grant(s) to {client.email}.",
+                "grants": serialized,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+    @action(detail=False, methods=['post'], url_path='grant', permission_classes=[IsOwnerOrManager])
+    def grant(self, request):
+        return self.create(request)
+
+    @action(detail=False, methods=['get'], url_path='my', permission_classes=[IsAuthenticated])
+    def my_grants(self, request):
+        now = timezone.now()
+        qs = FreeCreditGrant.all_objects.filter(
+            client=request.user,
+            is_active=True,
+            credits_remaining__gt=0,
+            expires_at__gt=now,
+        ).select_related('location', 'granted_by').order_by('expires_at')
+        location_id = request.query_params.get('location') or request.query_params.get('location_id')
+        if location_id:
+            qs = qs.filter(Q(location_id=location_id) | Q(location__isnull=True))
+
+        grants = list(qs)
+        balances = {'sessions': 0, 'appointments': 0, 'events': 0}
+        for g in grants:
+            for c in (g.categories or []):
+                if c in balances:
+                    balances[c] += g.credits_remaining
+
+        return Response({
+            "balances": balances,
+            "grants": FreeCreditGrantSerializer(grants, many=True, context={'request': request}).data,
+        })
+
+    def destroy(self, request, *args, **kwargs):
+        grant = self.get_object()
+        grant.is_active = False
+        grant.save(update_fields=['is_active', 'updated_at'])
+        return Response({"detail": "Free credit grant deactivated."}, status=status.HTTP_200_OK)
 
 

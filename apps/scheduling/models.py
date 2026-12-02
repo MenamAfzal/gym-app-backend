@@ -536,6 +536,7 @@ class Booking(UUIDMixin, TimestampMixin, TenantMixin):
     is_guest = models.BooleanField(default=False)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='booked')
     credit_source = models.ForeignKey(Package, on_delete=models.PROTECT, related_name='bookings', null=True, blank=True)
+    free_credit_grant = models.ForeignKey('FreeCreditGrant', on_delete=models.SET_NULL, related_name='bookings', null=True, blank=True)
     credits_used = models.PositiveIntegerField(default=1)
     checked_in_at = models.DateTimeField(null=True, blank=True)
     checked_out_at = models.DateTimeField(null=True, blank=True)
@@ -595,6 +596,7 @@ class Appointment(UUIDMixin, TimestampMixin, TenantMixin):
     end_at = models.DateTimeField()
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='scheduled')
     credit_source = models.ForeignKey(Package, on_delete=models.SET_NULL, null=True, blank=True, related_name='appointments')
+    free_credit_grant = models.ForeignKey('FreeCreditGrant', on_delete=models.SET_NULL, null=True, blank=True, related_name='appointments')
     credits_used = models.PositiveIntegerField(default=1)
 
     def __str__(self):
@@ -1023,6 +1025,10 @@ class EventEnrollment(UUIDMixin, TimestampMixin, TenantMixin):
         related_name='event_enrollments',
         help_text="The client pass instance from which credit was deducted (if paid)"
     )
+    free_credit_grant = models.ForeignKey(
+        'FreeCreditGrant', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='event_enrollments',
+    )
     credits_deducted = models.PositiveIntegerField(default=0)
 
     attended_sessions = models.ManyToManyField(
@@ -1041,6 +1047,41 @@ class EventEnrollment(UUIDMixin, TimestampMixin, TenantMixin):
 
     def __str__(self):
         return f"{self.client.email} enrolled in {self.event.title} ({self.status})"
+
+
+class FreeCreditGrant(UUIDMixin, TimestampMixin, TenantMixin):
+    CATEGORY_SESSIONS = 'sessions'
+    CATEGORY_APPOINTMENTS = 'appointments'
+    CATEGORY_EVENTS = 'events'
+    VALID_CATEGORIES = (CATEGORY_SESSIONS, CATEGORY_APPOINTMENTS, CATEGORY_EVENTS)
+
+    client = models.ForeignKey(User, on_delete=models.CASCADE, related_name='free_credit_grants')
+    location = models.ForeignKey(Location, on_delete=models.SET_NULL, null=True, blank=True, related_name='free_credit_grants')
+    granted_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='granted_free_credits')
+    categories = models.JSONField(default=list)
+    credits_granted = models.PositiveIntegerField()
+    credits_remaining = models.PositiveIntegerField()
+    validity_days = models.PositiveIntegerField(default=30)
+    expires_at = models.DateTimeField(db_index=True)
+    limitations = models.TextField(blank=True, default='')
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['tenant', 'client', 'is_active', 'expires_at'], name='sched_fcg_client_exp_idx'),
+        ]
+
+    @property
+    def is_expired(self):
+        return timezone.now() >= self.expires_at
+
+    def supports_category(self, category: str) -> bool:
+        return category in (self.categories or [])
+
+    def __str__(self):
+        cats = ', '.join(self.categories or [])
+        return f"{self.client.email}: {self.credits_remaining}/{self.credits_granted} [{cats}]"
 
 
 class TenantBookingSettings(UUIDMixin, TimestampMixin):

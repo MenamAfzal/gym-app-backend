@@ -173,8 +173,8 @@ def enroll_client(*, tenant, event_id, client, is_complimentary=False, notes="")
         else:
             raise EventCapacityError("This event is at maximum capacity.")
 
-    # 5. Handle Pass Credit Deduction for Paid Events
     package_to_charge = None
+    free_grant_to_charge = None
     credits_to_deduct = 0
     pricing_type = 'free'
 
@@ -186,36 +186,45 @@ def enroll_client(*, tenant, event_id, client, is_complimentary=False, notes="")
         pricing_type = 'pass'
         credits_to_deduct = event.credits_required
 
-        package_to_charge = Package.all_objects.select_for_update().filter(
+        from .services import deduct_free_credit_grant
+        free_grant_to_charge = deduct_free_credit_grant(
             client=client,
-            status='active',
-            credits_remaining__gte=credits_to_deduct,
-            expires_at__gt=timezone.now(),
-            package_type__location=event.location
-        ).order_by('expires_at').first()
+            category='events',
+            required_credits=credits_to_deduct,
+            location=event.location,
+        )
 
-        if not package_to_charge:
-            has_other = Package.all_objects.filter(
+        if not free_grant_to_charge:
+            package_to_charge = Package.all_objects.select_for_update().filter(
                 client=client,
                 status='active',
                 credits_remaining__gte=credits_to_deduct,
-                expires_at__gt=timezone.now()
-            ).exists()
-            if has_other:
-                raise ValidationError("Your purchased package is not valid for this location.")
-            raise EventPaymentRequiredError(
-                f"Insufficient credits or no active package found. Enrolling in this event requires {credits_to_deduct} credit(s)."
-            )
+                expires_at__gt=timezone.now(),
+                package_type__location=event.location
+            ).order_by('expires_at').first()
 
-        package_to_charge.credits_remaining -= credits_to_deduct
-        package_to_charge.save(update_fields=['credits_remaining'])
+            if not package_to_charge:
+                has_other = Package.all_objects.filter(
+                    client=client,
+                    status='active',
+                    credits_remaining__gte=credits_to_deduct,
+                    expires_at__gt=timezone.now()
+                ).exists()
+                if has_other:
+                    raise ValidationError("Your purchased package is not valid for this location.")
+                raise EventPaymentRequiredError(
+                    f"Insufficient credits or no active package found. Enrolling in this event requires {credits_to_deduct} credit(s)."
+                )
 
-    # 6. Create or re-activate Enrollment
+            package_to_charge.credits_remaining -= credits_to_deduct
+            package_to_charge.save(update_fields=['credits_remaining'])
+
     if existing:
         existing.status = 'registered'
         existing.pricing_type = pricing_type
         existing.credits_deducted = credits_to_deduct
         existing.credit_source = package_to_charge
+        existing.free_credit_grant = free_grant_to_charge
         existing.cancelled_at = None
         existing.cancellation_reason = ""
         existing.notes = notes
@@ -230,6 +239,7 @@ def enroll_client(*, tenant, event_id, client, is_complimentary=False, notes="")
             pricing_type=pricing_type,
             credits_deducted=credits_to_deduct,
             credit_source=package_to_charge,
+            free_credit_grant=free_grant_to_charge,
             notes=notes
         )
 
@@ -262,9 +272,11 @@ def cancel_enrollment(*, enrollment_id, user, reason="") -> EventEnrollment:
     cutoff_time = event.start_at - timedelta(hours=event.cancellation_cutoff_hours)
     is_early_cancellation = now <= cutoff_time
 
-    if was_registered and enrollment.credits_deducted > 0 and enrollment.credit_source:
-        if is_early_cancellation:
-            # Refund pass credits
+    if was_registered and enrollment.credits_deducted > 0 and is_early_cancellation:
+        if enrollment.free_credit_grant_id:
+            from .services import refund_free_credit_grant
+            refund_free_credit_grant(enrollment.free_credit_grant_id, enrollment.credits_deducted)
+        elif enrollment.credit_source:
             pkg = Package.all_objects.select_for_update().filter(id=enrollment.credit_source_id).first()
             if pkg:
                 pkg.credits_remaining += enrollment.credits_deducted
@@ -273,11 +285,6 @@ def cancel_enrollment(*, enrollment_id, user, reason="") -> EventEnrollment:
                     "Refunded %s credits to package %s for client %s on early cancellation of event %s",
                     enrollment.credits_deducted, pkg.id, enrollment.client_id, event.id
                 )
-        else:
-            logger.info(
-                "Late cancellation for client %s on event %s: no credits refunded (cutoff %s passed)",
-                enrollment.client_id, event.id, cutoff_time
-            )
 
     enrollment.status = 'cancelled'
     enrollment.cancelled_at = now
@@ -392,11 +399,15 @@ def cancel_event(*, event_id, reason="") -> Event:
 
     now = timezone.now()
     for enr in active_enrollments:
-        if enr.credits_deducted > 0 and enr.credit_source:
-            pkg = Package.all_objects.select_for_update().filter(id=enr.credit_source_id).first()
-            if pkg:
-                pkg.credits_remaining += enr.credits_deducted
-                pkg.save(update_fields=['credits_remaining'])
+        if enr.credits_deducted > 0:
+            if enr.free_credit_grant_id:
+                from .services import refund_free_credit_grant
+                refund_free_credit_grant(enr.free_credit_grant_id, enr.credits_deducted)
+            elif enr.credit_source:
+                pkg = Package.all_objects.select_for_update().filter(id=enr.credit_source_id).first()
+                if pkg:
+                    pkg.credits_remaining += enr.credits_deducted
+                    pkg.save(update_fields=['credits_remaining'])
         enr.status = 'cancelled'
         enr.cancelled_at = now
         enr.cancellation_reason = f"Event cancelled by host: {reason}" if reason else "Event cancelled by host."

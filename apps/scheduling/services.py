@@ -990,3 +990,37 @@ def get_eligible_substitutes_for_event_session(event_session, request=None):
         request=request,
     )
 
+
+def deduct_free_credit_grant(*, client, category: str, required_credits: int, location=None):
+    if not client or required_credits <= 0:
+        return None
+    from django.db.models import Q
+    from .models import FreeCreditGrant
+
+    location_id = getattr(location, 'id', location)
+    qs = FreeCreditGrant.all_objects.select_for_update().filter(
+        client=client,
+        is_active=True,
+        credits_remaining__gte=required_credits,
+        expires_at__gt=timezone.now(),
+    )
+    if location_id:
+        qs = qs.filter(Q(location_id=location_id) | Q(location__isnull=True))
+
+    for grant in qs.order_by('expires_at', 'created_at'):
+        if grant.supports_category(category):
+            grant.credits_remaining -= required_credits
+            grant.save(update_fields=['credits_remaining', 'updated_at'])
+            return grant
+    return None
+
+
+def refund_free_credit_grant(grant_id, credits: int) -> None:
+    if not grant_id or not credits or credits <= 0:
+        return
+    from .models import FreeCreditGrant
+    grant = FreeCreditGrant.all_objects.select_for_update().filter(id=grant_id).first()
+    if grant:
+        grant.credits_remaining += credits
+        grant.save(update_fields=['credits_remaining', 'updated_at'])
+

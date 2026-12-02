@@ -611,6 +611,14 @@ class NotificationService:
                 DeliveryPolicy.PUSH_ONLY,
                 False,
             ),
+            'free_credits_granted': (
+                'Free Credits Granted!',
+                'You have received complimentary credits from your gym.',
+                NotificationPriority.NORMAL,
+                NotificationType.GENERAL,
+                DeliveryPolicy.PUSH_ONLY,
+                True,
+            ),
         }
 
         return DEFAULTS.get(

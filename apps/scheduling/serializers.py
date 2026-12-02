@@ -8,7 +8,7 @@ from .models import (
     RecurrenceRule, ClassSession, Booking, Appointment, Waitlist,
     SubstituteRequest, PackageType, Package, PackageGrantSource, Payment, CancellationPolicy,
     StaffClientAssignment, FacilityAccessLog, ClientBookingPreference,
-    Event, EventSession, EventEnrollment, TenantBookingSettings
+    Event, EventSession, EventEnrollment, TenantBookingSettings, FreeCreditGrant
 )
 from apps.users.models import User, UserRole
 
@@ -1763,5 +1763,119 @@ class TenantBookingSettingsSerializer(serializers.ModelSerializer):
         if value < 0:
             raise serializers.ValidationError("Appointment late cancellation period cannot be negative.")
         return value
+
+
+class FreeCreditGrantSerializer(serializers.ModelSerializer):
+    client_email = serializers.CharField(source='client.email', read_only=True)
+    client_name = serializers.SerializerMethodField()
+    location_name = serializers.CharField(source='location.name', read_only=True, default=None)
+    granted_by_email = serializers.CharField(source='granted_by.email', read_only=True, default=None)
+    is_expired = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = FreeCreditGrant
+        fields = [
+            'id', 'client', 'client_email', 'client_name',
+            'location', 'location_name', 'granted_by', 'granted_by_email',
+            'categories', 'credits_granted', 'credits_remaining',
+            'validity_days', 'expires_at', 'is_expired', 'limitations',
+            'is_active', 'created_at',
+        ]
+        read_only_fields = fields
+
+    def get_client_name(self, obj):
+        return _format_user_name(obj.client)
+
+
+class FreeCreditGrantItemSerializer(serializers.Serializer):
+    categories = serializers.ListField(
+        child=serializers.CharField(),
+        required=False,
+    )
+    category = serializers.CharField(required=False)
+    credits = serializers.IntegerField(min_value=1)
+    validity_days = serializers.IntegerField(min_value=1, max_value=365, required=False)
+    expires_at = serializers.DateTimeField(required=False)
+    limitations = serializers.CharField(required=False, allow_blank=True, default='')
+    location = serializers.PrimaryKeyRelatedField(
+        queryset=Location.all_objects.all(), required=False, allow_null=True
+    )
+
+    def validate(self, data):
+        raw_cats = data.get('categories')
+        if not raw_cats and data.get('category'):
+            raw_cats = [data['category']]
+        if not raw_cats:
+            raise serializers.ValidationError({"categories": "At least one category (sessions, appointments, events) is required."})
+
+        alias_map = {
+            'session': 'sessions', 'sessions': 'sessions', 'class': 'sessions', 'classes': 'sessions',
+            'appointment': 'appointments', 'appointments': 'appointments',
+            'event': 'events', 'events': 'events', 'workshop': 'events', 'workshops': 'events',
+            'all': 'all',
+        }
+        normalized = []
+        for c in raw_cats:
+            key = alias_map.get(str(c).strip().lower())
+            if not key:
+                raise serializers.ValidationError({"categories": f"Invalid category '{c}'. Must be one of: sessions, appointments, events."})
+            if key == 'all':
+                normalized = list(FreeCreditGrant.VALID_CATEGORIES)
+                break
+            if key not in normalized:
+                normalized.append(key)
+
+        data['categories'] = normalized
+
+        validity_days = data.get('validity_days')
+        expires_at = data.get('expires_at')
+        if not validity_days and not expires_at:
+            raise serializers.ValidationError({"validity_days": "Either validity_days or expires_at is required for limited-period free credits."})
+        now = timezone.now()
+        if expires_at:
+            if expires_at <= now:
+                raise serializers.ValidationError({"expires_at": "Expiration date must be in the future."})
+            if not validity_days:
+                data['validity_days'] = max(1, (expires_at - now).days or 1)
+        else:
+            data['expires_at'] = now + timedelta(days=validity_days)
+
+        return data
+
+
+class FreeCreditGrantCreateSerializer(serializers.Serializer):
+    client = serializers.PrimaryKeyRelatedField(queryset=User.objects.all())
+    location = serializers.PrimaryKeyRelatedField(
+        queryset=Location.all_objects.all(), required=False, allow_null=True
+    )
+    grants = FreeCreditGrantItemSerializer(many=True, required=False)
+    categories = serializers.ListField(child=serializers.CharField(), required=False)
+    category = serializers.CharField(required=False)
+    credits = serializers.IntegerField(min_value=1, required=False)
+    validity_days = serializers.IntegerField(min_value=1, max_value=365, required=False)
+    expires_at = serializers.DateTimeField(required=False)
+    limitations = serializers.CharField(required=False, allow_blank=True, default='')
+
+    def validate(self, data):
+        client = data['client']
+        request = self.context.get('request')
+        tenant = getattr(request, 'tenant', None) if request else None
+        if tenant and client.tenant_id != tenant.id:
+            raise serializers.ValidationError({"client": "Target client does not belong to your gym."})
+        if client.role != UserRole.CLIENT:
+            raise serializers.ValidationError({"client": "Free credits can only be granted to clients."})
+        if not client.is_active:
+            raise serializers.ValidationError({"client": "Cannot grant free credits to an inactive client."})
+
+        grants = data.get('grants')
+        if not grants:
+            single_item = {
+                k: data[k] for k in ('categories', 'category', 'credits', 'validity_days', 'expires_at', 'limitations', 'location')
+                if k in data
+            }
+            item_ser = FreeCreditGrantItemSerializer(data=single_item)
+            item_ser.is_valid(raise_exception=True)
+            data['grants'] = [item_ser.validated_data]
+        return data
 
         

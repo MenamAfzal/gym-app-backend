@@ -761,6 +761,68 @@ def notify_waitlist_request_activity(waitlist) -> None:
         logger.warning("Failed in notify_waitlist_request_activity: %s", exc)
 
 
+def notify_free_credits_granted(grants, *, client, tenant, granted_by=None) -> None:
+    try:
+        if not grants or not client or not tenant:
+            return
+        cat_labels = {'sessions': 'Sessions', 'appointments': 'Appointments', 'events': 'Events'}
+        summary_parts = []
+        grants_payload = []
+        all_categories = []
+
+        for g in grants:
+            cats = [cat_labels.get(c, c.title()) for c in (g.categories or [])]
+            for c in (g.categories or []):
+                if c not in all_categories:
+                    all_categories.append(c)
+            cats_text = ', '.join(cats)
+            exp_text = g.expires_at.strftime('%b %d, %Y')
+            loc_text = f"Valid at {g.location.name} only" if g.location else "Valid at all gym locations"
+            lim_parts = [loc_text]
+            if g.limitations:
+                lim_parts.append(g.limitations.strip())
+            limitations_text = '. '.join(lim_parts)
+            summary_parts.append(
+                f"{g.credits_granted} free credit(s) for {cats_text} (valid for {g.validity_days} day(s) until {exp_text}; {limitations_text})"
+            )
+            grants_payload.append({
+                'grant_id': str(g.id),
+                'categories': g.categories,
+                'credits_granted': g.credits_granted,
+                'validity_days': g.validity_days,
+                'expires_at': g.expires_at.isoformat(),
+                'location_id': str(g.location_id) if g.location_id else None,
+                'location_name': g.location.name if g.location else None,
+                'limitations': limitations_text,
+            })
+
+        gym_name = getattr(tenant, 'name', '') or 'Your gym'
+        title = "You Received Free Credits!"
+        body = f"{gym_name} granted you: " + "; ".join(summary_parts) + "."
+        stamp = timezone.now().isoformat()
+
+        _emit_activity_notification(
+            tenant_id=tenant.id,
+            recipient_id=client.id,
+            event_type='free_credits_granted',
+            title=title,
+            body=body,
+            notification_type='GENERAL',
+            priority='NORMAL',
+            entity_id=grants[0].id,
+            extra_payload={
+                'entity_type': 'free_credit_grant',
+                'categories': all_categories,
+                'grants': grants_payload,
+                'granted_by': _resolve_user_display_name(granted_by, default_label='Gym Admin') if granted_by else 'Gym Admin',
+                'recipient_role': 'client',
+            },
+            idempotency_suffix=f"free_credits:{client.id}:{grants[0].id}:{stamp}",
+        )
+    except Exception as exc:
+        logger.warning("Failed in notify_free_credits_granted: %s", exc)
+
+
 def trigger_first_session_feedback_email(booking) -> bool:
     """
     Checks if `booking` is the client's FIRST attended/checked-in session in this gym (`tenant`).
@@ -975,24 +1037,27 @@ def cancel_session_bookings_and_refund(session):
             booking.cancellation_reason = 'Class session cancelled by facility'
             booking.save()
 
-            # Refund credit to package
-            pkg = None
-            if booking.credit_source_id:
-                try:
-                    pkg = Package.objects.select_for_update().get(id=booking.credit_source_id)
-                except Package.DoesNotExist:
-                    pkg = None
+            if booking.free_credit_grant_id:
+                from .services import refund_free_credit_grant
+                refund_free_credit_grant(booking.free_credit_grant_id, booking.credits_used or 1)
+            else:
+                pkg = None
+                if booking.credit_source_id:
+                    try:
+                        pkg = Package.objects.select_for_update().get(id=booking.credit_source_id)
+                    except Package.DoesNotExist:
+                        pkg = None
 
-            if not pkg:
-                pkg = Package.objects.filter(
-                    client=booking.client,
-                    tenant=session.tenant
-                ).order_by('-purchased_at').first()
+                if not pkg:
+                    pkg = Package.objects.filter(
+                        client=booking.client,
+                        tenant=session.tenant
+                    ).order_by('-purchased_at').first()
 
-            if pkg:
-                pkg.credits_remaining += 1
-                pkg.save()
-                logger.info(f"Refunded 1 credit to package {pkg.id} for client {booking.client.email}")
+                if pkg:
+                    pkg.credits_remaining += 1
+                    pkg.save()
+                    logger.info(f"Refunded 1 credit to package {pkg.id} for client {booking.client.email}")
 
             try:
                 from apps.notifications.services import NotificationService

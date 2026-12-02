@@ -3781,6 +3781,138 @@ class CrossMidnightStaffAvailabilityTests(TestCase):
         self.assertEqual(Waitlist.all_objects.get(id=wl2_again_id).status, 'converted')
         self.assertTrue(Booking.all_objects.filter(client=client2, session=session, status='booked').exists())
 
+    @patch('apps.notifications.tasks.deliver_inbox_task.delay')
+    def test_grant_free_credits_by_category_validity_notification_and_booking_usage(self, mock_deliver):
+        from datetime import timezone as dt_timezone
+        from apps.notifications.models import NotificationInbox
+        from apps.scheduling.models import Event, FreeCreditGrant
+
+        self.client.force_authenticate(user=self.owner)
+        res_grant = self.client.post(
+            '/api/v1/scheduling/free-credits/grant/',
+            {
+                "client": str(self.client1.id),
+                "location": str(self.loc_boston.id),
+                "grants": [
+                    {"categories": ["sessions"], "credits": 1, "validity_days": 14, "limitations": "Morning sessions only"},
+                    {"categories": ["appointments"], "credits": 1, "validity_days": 7, "limitations": "1-on-1 PT only"},
+                    {"categories": ["events"], "credits": 1, "validity_days": 30, "limitations": "Workshops only"},
+                ],
+            },
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_grant.status_code, 201)
+        self.assertEqual(len(res_grant.data['grants']), 3)
+
+        notif = NotificationInbox.all_objects.filter(
+            recipient=self.client1,
+            action_payload__activity_type='free_credits_granted',
+        ).first()
+        self.assertIsNotNone(notif)
+        self.assertIn("Sessions", notif.body)
+        self.assertIn("Appointments", notif.body)
+        self.assertIn("Events", notif.body)
+        self.assertIn("14 day(s)", notif.body)
+        self.assertIn("Morning sessions only", notif.body)
+        self.assertEqual(len(notif.action_payload['grants']), 3)
+
+        self.client.force_authenticate(user=self.client1)
+        res_my = self.client.get(
+            '/api/v1/scheduling/free-credits/my/',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_my.status_code, 200)
+        self.assertEqual(res_my.data['balances'], {'sessions': 1, 'appointments': 1, 'events': 1})
+
+        target_date = (timezone.now() + timedelta(days=3)).date()
+        sess_start = timezone.make_aware(datetime.combine(target_date, time(9, 0)), dt_timezone.utc)
+        appt_start = timezone.make_aware(datetime.combine(target_date, time(12, 0)), dt_timezone.utc)
+        event_start = timezone.make_aware(datetime.combine(target_date, time(15, 0)), dt_timezone.utc)
+
+        template = ClassTemplate.objects.create(
+            tenant=self.tenant, location=self.loc_boston, name="Free Credit HIIT", duration_min=60, default_capacity=10
+        )
+        session = ClassSession.objects.create(
+            tenant=self.tenant, template=template, staff=self.trainer1,
+            start_at=sess_start, end_at=sess_start + timedelta(hours=1), capacity=10, status='scheduled'
+        )
+        event = Event.objects.create(
+            tenant=self.tenant, location=self.loc_boston, primary_instructor=self.trainer1,
+            title="Paid Mobility Workshop", category="workshop",
+            start_at=event_start, end_at=event_start + timedelta(hours=2),
+            capacity=10, is_free=False, credits_required=1, status='published'
+        )
+
+        res_book = self.client.post(
+            '/api/v1/scheduling/bookings/',
+            {"session": str(session.id)},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_book.status_code, 201)
+        booking_id = res_book.data['id']
+
+        res_appt = self.client.post(
+            '/api/v1/scheduling/appointments/',
+            {
+                "provider": str(self.trainer1.id),
+                "location": str(self.loc_boston.id),
+                "start_at": appt_start.isoformat(),
+                "end_at": (appt_start + timedelta(hours=1)).isoformat(),
+            },
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_appt.status_code, 201)
+
+        res_enroll = self.client.post(
+            f'/api/v1/scheduling/workshops/{event.id}/enroll/',
+            {},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_enroll.status_code, 201)
+
+        res_my_after = self.client.get(
+            '/api/v1/scheduling/free-credits/my/',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_my_after.data['balances'], {'sessions': 0, 'appointments': 0, 'events': 0})
+
+        res_cancel_bk = self.client.delete(
+            f'/api/v1/scheduling/bookings/{booking_id}/',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_cancel_bk.status_code, 200)
+        res_my_refund = self.client.get(
+            '/api/v1/scheduling/free-credits/my/',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_my_refund.data['balances']['sessions'], 1)
+
+        res_wrong_cat = self.client.post(
+            '/api/v1/scheduling/appointments/',
+            {
+                "provider": str(self.trainer2.id),
+                "location": str(self.loc_boston.id),
+                "start_at": (appt_start + timedelta(days=1)).isoformat(),
+                "end_at": (appt_start + timedelta(days=1, hours=1)).isoformat(),
+            },
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_wrong_cat.status_code, 402)
+
+        FreeCreditGrant.all_objects.filter(client=self.client1).update(expires_at=timezone.now() - timedelta(hours=1))
+        res_expired = self.client.post(
+            '/api/v1/scheduling/bookings/',
+            {"session": str(session.id)},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_expired.status_code, 402)
+
 
 
 
