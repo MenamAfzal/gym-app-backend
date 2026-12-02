@@ -3505,6 +3505,130 @@ class CrossMidnightStaffAvailabilityTests(TestCase):
         self.assertEqual(res_inbox.status_code, 200)
         self.assertGreaterEqual(res_inbox.data['count'], 5)
 
+    def test_eligible_substitutes_and_trainer_self_only_availability_guard(self):
+        from datetime import timezone as dt_timezone
+        from apps.scheduling.models import StaffLocation
+
+        trainer3 = User.objects.create_user(
+            email="trainer3@bostongym.com", password="password123", role=UserRole.TRAINER, tenant=self.tenant
+        )
+        trainer4 = User.objects.create_user(
+            email="trainer4@bostongym.com", password="password123", role=UserRole.TRAINER, tenant=self.tenant
+        )
+        for tr in (self.trainer1, self.trainer2, trainer3, trainer4):
+            StaffLocation.objects.create(tenant=self.tenant, staff=tr, location=self.loc_boston)
+
+        target_date = (timezone.now() + timedelta(days=4)).date()
+        weekday_name = target_date.strftime('%A').lower()
+        sess_start = timezone.make_aware(datetime.combine(target_date, time(10, 0)), dt_timezone.utc)
+        sess_end = sess_start + timedelta(hours=1)
+
+        template = ClassTemplate.objects.create(
+            tenant=self.tenant, location=self.loc_boston, name="Strength 101", duration_min=60, default_capacity=12
+        )
+        session = ClassSession.objects.create(
+            tenant=self.tenant, template=template, staff=self.trainer1,
+            start_at=sess_start, end_at=sess_end, capacity=12, status='scheduled'
+        )
+
+        StaffAvailability.objects.create(
+            tenant=self.tenant, staff=self.trainer2, location=self.loc_boston,
+            weekday_or_date=weekday_name, start_time=time(8, 0), end_time=time(14, 0), is_blackout=False
+        )
+        StaffAvailability.objects.create(
+            tenant=self.tenant, staff=trainer3, location=self.loc_boston,
+            weekday_or_date=str(target_date), start_time=time(9, 0), end_time=time(12, 0), is_blackout=True
+        )
+        Appointment.objects.create(
+            tenant=self.tenant, client=self.client1, provider=trainer4, location=self.loc_boston,
+            start_at=sess_start, end_at=sess_end, status='scheduled'
+        )
+
+        self.client.force_authenticate(user=self.owner)
+        res = self.client.get(
+            f'/api/v1/scheduling/sessions/{session.id}/eligible-substitutes/',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res.status_code, 200)
+        staff_by_id = {item['id']: item for item in res.data['staff']}
+        self.assertNotIn(str(self.trainer1.id), staff_by_id)
+
+        self.assertTrue(staff_by_id[str(self.trainer2.id)]['is_eligible'])
+        self.assertTrue(staff_by_id[str(self.trainer2.id)]['is_within_working_hours'])
+        self.assertFalse(staff_by_id[str(self.trainer2.id)]['is_unavailable'])
+
+        self.assertFalse(staff_by_id[str(trainer3.id)]['is_eligible'])
+        self.assertTrue(staff_by_id[str(trainer3.id)]['is_unavailable'])
+        self.assertEqual(staff_by_id[str(trainer3.id)]['conflict_type'], 'blackout')
+        self.assertIsNotNone(staff_by_id[str(trainer3.id)]['unavailability_window'])
+
+        self.assertFalse(staff_by_id[str(trainer4.id)]['is_eligible'])
+        self.assertFalse(staff_by_id[str(trainer4.id)]['is_unavailable'])
+        self.assertEqual(staff_by_id[str(trainer4.id)]['conflict_type'], 'appointment_overlap')
+
+        self.assertEqual(res.data['staff'][0]['id'], str(self.trainer2.id))
+
+        res_sub_fail = self.client.patch(
+            f'/api/v1/scheduling/sessions/{session.id}/',
+            {"staff": str(trainer3.id)},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_sub_fail.status_code, 400)
+
+        res_sub_ok = self.client.patch(
+            f'/api/v1/scheduling/sessions/{session.id}/',
+            {"staff": str(self.trainer2.id)},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_sub_ok.status_code, 200)
+        self.assertEqual(str(res_sub_ok.data['staff']), str(self.trainer2.id))
+
+        self.client.force_authenticate(user=self.trainer2)
+        res_other_create = self.client.post(
+            '/api/v1/scheduling/staff-availability/',
+            {
+                "staff": str(trainer3.id),
+                "location": str(self.loc_boston.id),
+                "weekday_or_date": str(target_date + timedelta(days=1)),
+                "start_time": "10:00:00",
+                "end_time": "12:00:00",
+                "is_blackout": True,
+            },
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_other_create.status_code, 403)
+
+        res_self_create = self.client.post(
+            '/api/v1/scheduling/staff-availability/',
+            {
+                "location": str(self.loc_boston.id),
+                "weekday_or_date": str(target_date + timedelta(days=1)),
+                "start_time": "10:00:00",
+                "end_time": "12:00:00",
+                "is_blackout": True,
+            },
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_self_create.status_code, 201)
+        own_id = res_self_create.data['id']
+
+        other_blackout = StaffAvailability.objects.filter(staff=trainer3, is_blackout=True).first()
+        res_other_del = self.client.delete(
+            f'/api/v1/scheduling/staff-availability/{other_blackout.id}/',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_other_del.status_code, 403)
+
+        res_self_del = self.client.delete(
+            f'/api/v1/scheduling/staff-availability/{own_id}/',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_self_del.status_code, 204)
+
 
 
 

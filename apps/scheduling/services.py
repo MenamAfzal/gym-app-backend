@@ -847,3 +847,108 @@ def check_staff_availability_conflict(
                     })
         return
 
+
+def get_eligible_substitutes_for_session(session, request=None):
+    from django.db.models import Q
+    from apps.users.models import User, UserRole
+    from .models import StaffAvailability
+
+    tenant = getattr(session, 'tenant', None)
+    location = session.template.location if getattr(session, 'template', None) else None
+    location_id = getattr(location, 'id', None)
+    start_at = session.start_at
+    end_at = session.end_at
+
+    candidates_qs = User.objects.filter(
+        tenant=tenant,
+        role__in=[UserRole.TRAINER, UserRole.GYM_MANAGER, UserRole.GYM_OWNER],
+        is_active=True,
+    ).select_related('profile')
+
+    if session.staff_id:
+        candidates_qs = candidates_qs.exclude(id=session.staff_id)
+
+    if location_id:
+        loc_candidates = candidates_qs.filter(
+            Q(staff_locations__location_id=location_id) | Q(profile__primary_location_id=location_id)
+        ).distinct()
+        candidates = list(loc_candidates) if loc_candidates.exists() else list(candidates_qs)
+    else:
+        candidates = list(candidates_qs)
+
+    candidate_ids = [u.id for u in candidates]
+    working_avails = StaffAvailability.all_objects.filter(
+        staff_id__in=candidate_ids,
+        is_blackout=False,
+    )
+    if location_id:
+        working_avails = working_avails.filter(Q(location_id=location_id) | Q(location__isnull=True))
+
+    working_map = {}
+    for av in working_avails:
+        working_map.setdefault(av.staff_id, []).append(av)
+
+    results = []
+    for staff in candidates:
+        conflict = check_staff_schedule_and_cooldown_conflict(
+            staff=staff,
+            start_at=start_at,
+            end_at=end_at,
+            tenant=tenant,
+            location=location,
+            exclude_session_id=session.id,
+            check_blackout=True,
+        )
+        blackout_hit = find_staff_blackout_overlap(staff, start_at, end_at, location=location)
+        is_unavailable = blackout_hit is not None
+        unavailability_window = None
+        if blackout_hit:
+            b_obj, b_start, b_end = blackout_hit
+            unavailability_window = {
+                "id": str(b_obj.id),
+                "weekday_or_date": b_obj.weekday_or_date,
+                "start_time": b_obj.start_time.isoformat(),
+                "end_time": b_obj.end_time.isoformat(),
+                "start_at": b_start.isoformat(),
+                "end_at": b_end.isoformat(),
+            }
+
+        intervals = []
+        for av in working_map.get(staff.id, []):
+            intervals.extend(
+                get_candidate_intervals_for_target_date(av.weekday_or_date, av.start_time, av.end_time, start_at.date())
+            )
+        within_hours = _intervals_cover_target(intervals, start_at, end_at)
+
+        profile = getattr(staff, 'profile', None)
+        full_name = ""
+        if profile:
+            full_name = f"{profile.first_name or ''} {profile.last_name or ''}".strip() or (profile.nickname or "")
+        if not full_name:
+            full_name = f"{staff.first_name or ''} {staff.last_name or ''}".strip() or staff.email
+
+        image_url = None
+        if profile and getattr(profile, 'profile_image', None):
+            try:
+                image_url = request.build_absolute_uri(profile.profile_image.url) if request else profile.profile_image.url
+            except Exception:
+                image_url = None
+
+        results.append({
+            "id": str(staff.id),
+            "name": full_name,
+            "email": staff.email,
+            "role": staff.role,
+            "image": image_url,
+            "is_eligible": conflict is None,
+            "is_within_working_hours": within_hours,
+            "is_unavailable": is_unavailable,
+            "has_conflict": conflict is not None,
+            "conflict_type": conflict["type"] if conflict else None,
+            "conflict_reason": conflict["detail"] if conflict else None,
+            "unavailability_window": unavailability_window,
+        })
+
+    results.sort(key=lambda r: (not r["is_eligible"], not r["is_within_working_hours"], r["name"].lower()))
+    return results
+

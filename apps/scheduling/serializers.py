@@ -184,6 +184,7 @@ class StaffAvailabilitySerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'staff_name', 'location_name', 'created_at']
         extra_kwargs = {
+            'staff': {'required': False},
             'location': {'required': False, 'allow_null': True}
         }
 

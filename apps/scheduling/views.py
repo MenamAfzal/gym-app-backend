@@ -567,9 +567,12 @@ class StaffAvailabilityViewSet(viewsets.ModelViewSet):
         return qs
 
     def perform_create(self, serializer):
+        from rest_framework.exceptions import PermissionDenied
         user = self.request.user
         tenant = getattr(self.request, 'tenant', None) or getattr(user, 'tenant', None)
         target_staff = serializer.validated_data.get('staff') or user
+        if getattr(user, 'role', None) == UserRole.TRAINER and target_staff.id != user.id:
+            raise PermissionDenied("You can only manage your own availability.")
         location = serializer.validated_data.get('location')
         check_staff_availability_conflict(
             staff=target_staff,
@@ -600,8 +603,12 @@ class StaffAvailabilityViewSet(viewsets.ModelViewSet):
         )
 
     def perform_update(self, serializer):
+        from rest_framework.exceptions import PermissionDenied
         instance = serializer.instance
+        user = self.request.user
         target_staff = serializer.validated_data.get('staff') or instance.staff
+        if getattr(user, 'role', None) == UserRole.TRAINER and (instance.staff_id != user.id or target_staff.id != user.id):
+            raise PermissionDenied("You can only manage your own availability.")
         weekday_or_date = serializer.validated_data.get('weekday_or_date', instance.weekday_or_date)
         start_time = serializer.validated_data.get('start_time', instance.start_time)
         end_time = serializer.validated_data.get('end_time', instance.end_time)
@@ -635,7 +642,10 @@ class StaffAvailabilityViewSet(viewsets.ModelViewSet):
         )
 
     def destroy(self, request, *args, **kwargs):
+        from rest_framework.exceptions import PermissionDenied
         instance = self.get_object()
+        if getattr(request.user, 'role', None) == UserRole.TRAINER and instance.staff_id != request.user.id:
+            raise PermissionDenied("You can only manage your own availability.")
         check_staff_availability_conflict(
             staff=instance.staff,
             weekday_or_date=instance.weekday_or_date,
@@ -1135,6 +1145,24 @@ class ClassSessionViewSet(viewsets.ModelViewSet):
         return Response({
             "detail": "Spot unblocked successfully.",
             "blocked_spots": session.blocked_spots
+        })
+
+    @action(detail=True, methods=['get'], url_path='eligible-substitutes', permission_classes=[IsOwnerOrManager])
+    def eligible_substitutes(self, request, pk=None):
+        session = self.get_object()
+        from .services import get_eligible_substitutes_for_session
+        staff_list = get_eligible_substitutes_for_session(session, request=request)
+        return Response({
+            "session_id": str(session.id),
+            "class_name": session.template.name if session.template else "",
+            "start_at": session.start_at,
+            "end_at": session.end_at,
+            "location_id": str(session.template.location_id) if session.template else None,
+            "location_name": session.template.location.name if session.template and session.template.location else "",
+            "current_staff_id": str(session.staff_id) if session.staff_id else None,
+            "eligible_count": sum(1 for s in staff_list if s["is_eligible"]),
+            "unavailable_count": sum(1 for s in staff_list if s["is_unavailable"]),
+            "staff": staff_list,
         })
 
 
