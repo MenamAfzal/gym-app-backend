@@ -670,3 +670,124 @@ class MindbodyEventsTestCase(APITestCase):
         }
         res_ny = self.client.post('/api/v1/scheduling/workshops/', ny_evening_payload, format='json')
         self.assertEqual(res_ny.status_code, status.HTTP_201_CREATED)
+
+    @patch('apps.notifications.tasks.deliver_inbox_task.delay')
+    def test_event_session_staff_substitution_on_unavailability(self, mock_deliver):
+        from datetime import time as time_cls
+        from .models import StaffAvailability, StaffLocation
+        from apps.notifications.models import NotificationInbox
+
+        trainer2 = User.objects.create_user(
+            email="trainer2@mbtest.com", password="password123", role=UserRole.TRAINER, tenant=self.tenant
+        )
+        trainer3 = User.objects.create_user(
+            email="trainer3@mbtest.com", password="password123", role=UserRole.TRAINER, tenant=self.tenant
+        )
+        for tr in (self.trainer, trainer2, trainer3):
+            StaffLocation.objects.create(tenant=self.tenant, staff=tr, location=self.location)
+
+        day1_start = (timezone.now() + timedelta(days=5)).replace(hour=9, minute=0, second=0, microsecond=0)
+        day2_start = day1_start + timedelta(days=1)
+
+        self.client.force_authenticate(user=self.owner)
+        res_create = self.client.post(
+            '/api/v1/scheduling/workshops/',
+            {
+                "title": "2-Day Mobility Camp",
+                "category": "bootcamp",
+                "location": str(self.location.id),
+                "room": str(self.room.id),
+                "primary_instructor": str(self.trainer.id),
+                "event_type": "series",
+                "start_at": day1_start.isoformat(),
+                "end_at": (day2_start + timedelta(hours=2)).isoformat(),
+                "capacity": 15,
+                "is_free": True,
+                "sessions": [
+                    {
+                        "title": "Day 1 Mobility",
+                        "start_at": day1_start.isoformat(),
+                        "end_at": (day1_start + timedelta(hours=2)).isoformat(),
+                        "instructor": str(self.trainer.id),
+                    },
+                    {
+                        "title": "Day 2 Recovery",
+                        "start_at": day2_start.isoformat(),
+                        "end_at": (day2_start + timedelta(hours=2)).isoformat(),
+                        "instructor": str(self.trainer.id),
+                    },
+                ],
+            },
+            format='json',
+        )
+        self.assertEqual(res_create.status_code, status.HTTP_201_CREATED)
+        event_id = res_create.data['id']
+
+        StaffAvailability.objects.create(
+            tenant=self.tenant, staff=self.trainer, location=self.location,
+            weekday_or_date=str(day2_start.date()), start_time=time_cls(8, 0), end_time=time_cls(12, 0), is_blackout=True
+        )
+        StaffAvailability.objects.create(
+            tenant=self.tenant, staff=trainer2, location=self.location,
+            weekday_or_date=day2_start.strftime('%A').lower(), start_time=time_cls(8, 0), end_time=time_cls(14, 0), is_blackout=False
+        )
+        StaffAvailability.objects.create(
+            tenant=self.tenant, staff=trainer3, location=self.location,
+            weekday_or_date=str(day2_start.date()), start_time=time_cls(9, 0), end_time=time_cls(11, 0), is_blackout=True
+        )
+
+        res_detail = self.client.get(f'/api/v1/scheduling/workshops/{event_id}/')
+        self.assertEqual(res_detail.status_code, status.HTTP_200_OK)
+        sessions = res_detail.data['sessions']
+        self.assertEqual(len(sessions), 2)
+        self.assertFalse(sessions[0]['is_instructor_unavailable'])
+        self.assertTrue(sessions[1]['is_instructor_unavailable'])
+        self.assertIsNotNone(sessions[1]['instructor_unavailability'])
+
+        day1_session_id = sessions[0]['id']
+        day2_session_id = sessions[1]['id']
+
+        res_elig = self.client.get(
+            f'/api/v1/scheduling/workshops/{event_id}/sessions/{day2_session_id}/eligible-substitutes/'
+        )
+        self.assertEqual(res_elig.status_code, status.HTTP_200_OK)
+        by_id = {s['id']: s for s in res_elig.data['staff']}
+        self.assertTrue(by_id[str(trainer2.id)]['is_eligible'])
+        self.assertTrue(by_id[str(trainer2.id)]['is_within_working_hours'])
+        self.assertFalse(by_id[str(trainer3.id)]['is_eligible'])
+        self.assertTrue(by_id[str(trainer3.id)]['is_unavailable'])
+        self.assertEqual(by_id[str(trainer3.id)]['conflict_type'], 'blackout')
+
+        res_sub_fail = self.client.post(
+            f'/api/v1/scheduling/workshops/{event_id}/sessions/{day2_session_id}/substitute/',
+            {"instructor": str(trainer3.id)},
+            format='json',
+        )
+        self.assertEqual(res_sub_fail.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_sub_ok = self.client.post(
+            f'/api/v1/scheduling/workshops/{event_id}/sessions/{day2_session_id}/substitute/',
+            {"instructor": str(trainer2.id)},
+            format='json',
+        )
+        self.assertEqual(res_sub_ok.status_code, status.HTTP_200_OK)
+        self.assertEqual(str(res_sub_ok.data['session']['instructor']), str(trainer2.id))
+        self.assertFalse(res_sub_ok.data['session']['is_instructor_unavailable'])
+
+        day1_obj = EventSession.objects.get(id=day1_session_id)
+        day2_obj = EventSession.objects.get(id=day2_session_id)
+        self.assertEqual(day1_obj.instructor_id, self.trainer.id)
+        self.assertEqual(day2_obj.instructor_id, trainer2.id)
+
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=trainer2,
+                action_payload__event_session_id=str(day2_session_id),
+            ).exists()
+        )
+        self.assertTrue(
+            NotificationInbox.all_objects.filter(
+                recipient=self.trainer,
+                action_payload__event_session_id=str(day2_session_id),
+            ).exists()
+        )

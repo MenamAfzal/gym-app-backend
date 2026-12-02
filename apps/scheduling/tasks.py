@@ -631,6 +631,85 @@ def notify_event_enrollment_activity(enrollment, *, action: str = 'registered') 
         logger.warning("Failed in notify_event_enrollment_activity: %s", exc)
 
 
+def notify_event_session_substitute(event_session, *, old_instructor=None, new_instructor=None) -> None:
+    try:
+        event = getattr(event_session, 'event', None)
+        tenant = getattr(event_session, 'tenant', None) or getattr(event, 'tenant', None)
+        if not event or not tenant or not new_instructor:
+            return
+
+        location = getattr(event, 'location', None)
+        session_label = event_session.title or f"{event.title} (Session {event_session.session_number})"
+        time_str = _format_activity_datetime(event_session.start_at)
+        old_name = _resolve_user_display_name(old_instructor, default_label='Previous instructor') if old_instructor else 'Unassigned'
+        new_name = _resolve_user_display_name(new_instructor, default_label='Substitute instructor')
+        stamp = timezone.now().isoformat()
+
+        base_payload = {
+            'entity_type': 'event_session',
+            'event_id': str(event.id),
+            'event_session_id': str(event_session.id),
+            'event_title': event.title,
+            'session_title': session_label,
+            'start_at': event_session.start_at.isoformat() if event_session.start_at else '',
+            'old_instructor_id': str(old_instructor.id) if old_instructor else None,
+            'old_instructor_name': old_name,
+            'new_instructor_id': str(new_instructor.id),
+            'new_instructor_name': new_name,
+            'location_id': str(location.id) if location else None,
+            'location_name': getattr(location, 'name', '') if location else '',
+        }
+
+        title = f"Event Substitute Assigned: {session_label}"
+        notified_ids = set()
+
+        if getattr(new_instructor, 'is_active', True):
+            _emit_activity_notification(
+                tenant_id=tenant.id,
+                recipient_id=new_instructor.id,
+                event_type='substitute_assigned',
+                title=title,
+                body=f"You have been assigned to cover event session '{session_label}' on {time_str}.",
+                notification_type='CLASS',
+                priority='HIGH',
+                entity_id=event_session.id,
+                extra_payload={**base_payload, 'recipient_role': 'substitute_staff'},
+                idempotency_suffix=f"event_sub:{event_session.id}:{stamp}",
+            )
+            notified_ids.add(str(new_instructor.id))
+
+        if old_instructor and old_instructor.id != new_instructor.id and getattr(old_instructor, 'is_active', True):
+            _emit_activity_notification(
+                tenant_id=tenant.id,
+                recipient_id=old_instructor.id,
+                event_type='substitute_assigned',
+                title=title,
+                body=f"{new_name} has been assigned to cover your event session '{session_label}' on {time_str}.",
+                notification_type='CLASS',
+                priority='HIGH',
+                entity_id=event_session.id,
+                extra_payload={**base_payload, 'recipient_role': 'previous_staff'},
+                idempotency_suffix=f"event_sub:{event_session.id}:{stamp}",
+            )
+            notified_ids.add(str(old_instructor.id))
+
+        for admin_user in get_tenant_admin_recipients(tenant, location=location, exclude_user_ids=notified_ids):
+            _emit_activity_notification(
+                tenant_id=tenant.id,
+                recipient_id=admin_user.id,
+                event_type='substitute_assigned',
+                title=title,
+                body=f"{new_name} replaced {old_name} for event session '{session_label}' on {time_str}.",
+                notification_type='CLASS',
+                priority='HIGH',
+                entity_id=event_session.id,
+                extra_payload={**base_payload, 'recipient_role': 'admin'},
+                idempotency_suffix=f"event_sub:{event_session.id}:{stamp}",
+            )
+    except Exception as exc:
+        logger.warning("Failed in notify_event_session_substitute: %s", exc)
+
+
 def trigger_first_session_feedback_email(booking) -> bool:
     """
     Checks if `booking` is the client's FIRST attended/checked-in session in this gym (`tenant`).

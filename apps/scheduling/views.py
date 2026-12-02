@@ -32,7 +32,7 @@ from .serializers import (
     PaymentSerializer, CancellationPolicySerializer,
     StaffAssignClientSerializer,
     EventListSerializer, EventDetailSerializer, EventCreateUpdateSerializer,
-    EventEnrollmentSerializer, EventEnrollRequestSerializer, EventRosterSerializer,
+    EventSessionSerializer, EventEnrollmentSerializer, EventEnrollRequestSerializer, EventRosterSerializer,
     TenantBookingSettingsSerializer
 )
 from .services import (
@@ -3104,7 +3104,10 @@ class EventViewSet(viewsets.ModelViewSet):
         user = getattr(self.request, 'user', None)
         if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
             return [IsOwnerOrManager()]
-        if self.action in ['create', 'update', 'partial_update', 'destroy', 'cancel_event']:
+        if self.action in [
+            'create', 'update', 'partial_update', 'destroy', 'cancel_event',
+            'event_session_eligible_substitutes', 'substitute_event_session',
+        ]:
             return [IsOwnerOrManager()]
         elif self.action in ['roster', 'check_in']:
             return [IsGymStaffOrOwner()]
@@ -3409,6 +3412,98 @@ class EventViewSet(viewsets.ModelViewSet):
 
         serializer = EventEnrollmentSerializer(enrollments, many=True, context={'request': request})
         return Response(serializer.data)
+
+    @action(
+        detail=True,
+        methods=['get'],
+        url_path=r'sessions/(?P<session_id>[^/.]+)/eligible-substitutes',
+        permission_classes=[IsOwnerOrManager],
+    )
+    def event_session_eligible_substitutes(self, request, pk=None, session_id=None):
+        event = self.get_object()
+        event_session = get_object_or_404(EventSession.all_objects.select_related('event', 'event__location', 'instructor'), id=session_id, event=event)
+        from .services import get_eligible_substitutes_for_event_session
+        staff_list = get_eligible_substitutes_for_event_session(event_session, request=request)
+        return Response({
+            "event_id": str(event.id),
+            "event_session_id": str(event_session.id),
+            "title": event_session.title or event.title,
+            "start_at": event_session.start_at,
+            "end_at": event_session.end_at,
+            "location_id": str(event.location_id) if event.location_id else None,
+            "location_name": event.location.name if event.location else "",
+            "current_instructor_id": str(event_session.instructor_id) if event_session.instructor_id else None,
+            "eligible_count": sum(1 for s in staff_list if s["is_eligible"]),
+            "unavailable_count": sum(1 for s in staff_list if s["is_unavailable"]),
+            "staff": staff_list,
+        })
+
+    @action(
+        detail=True,
+        methods=['post', 'patch'],
+        url_path=r'sessions/(?P<session_id>[^/.]+)/substitute',
+        permission_classes=[IsOwnerOrManager],
+    )
+    @transaction.atomic
+    def substitute_event_session(self, request, pk=None, session_id=None):
+        event = self.get_object()
+        event_session = get_object_or_404(
+            EventSession.all_objects.select_for_update().select_related('event', 'event__location', 'instructor'),
+            id=session_id,
+            event=event,
+        )
+        if event.status == 'cancelled' or event_session.status == 'cancelled':
+            return Response({"detail": "Cannot substitute instructor for a cancelled event session."}, status=status.HTTP_400_BAD_REQUEST)
+
+        staff_id = (
+            request.data.get('instructor')
+            or request.data.get('instructor_id')
+            or request.data.get('staff')
+            or request.data.get('staff_id')
+            or request.data.get('trainer')
+        )
+        if not staff_id:
+            return Response({"detail": "instructor (or staff) is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        replacement = get_object_or_404(
+            User,
+            id=staff_id,
+            tenant=event.tenant,
+            role__in=[UserRole.TRAINER, UserRole.GYM_MANAGER, UserRole.GYM_OWNER],
+            is_active=True,
+        )
+
+        from .services import check_staff_schedule_and_cooldown_conflict
+        conflict = check_staff_schedule_and_cooldown_conflict(
+            staff=replacement,
+            start_at=event_session.start_at,
+            end_at=event_session.end_at,
+            tenant=event.tenant,
+            location=event.location,
+            exclude_event_session_id=event_session.id,
+            check_blackout=True,
+        )
+        if conflict:
+            return Response({"detail": conflict["detail"], "instructor": conflict["detail"]}, status=status.HTTP_400_BAD_REQUEST)
+
+        old_instructor = event_session.instructor
+        event_session.instructor = replacement
+        event_session.save(update_fields=['instructor', 'updated_at'])
+
+        if event.event_type == 'single' and event.sessions.count() == 1:
+            event.primary_instructor = replacement
+            event.save(update_fields=['primary_instructor', 'updated_at'])
+
+        from .tasks import notify_event_session_substitute
+        notify_event_session_substitute(event_session, old_instructor=old_instructor, new_instructor=replacement)
+
+        return Response(
+            {
+                "detail": "Event session instructor replaced successfully.",
+                "session": EventSessionSerializer(event_session, context={'request': request}).data,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class EventEnrollmentViewSet(viewsets.ReadOnlyModelViewSet):

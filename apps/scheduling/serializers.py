@@ -1159,15 +1159,47 @@ class EventSessionSerializer(serializers.ModelSerializer):
     instructor_image = serializers.SerializerMethodField()
     staff_name = serializers.SerializerMethodField()
     staff_image = serializers.SerializerMethodField()
+    is_instructor_unavailable = serializers.SerializerMethodField()
+    instructor_unavailability = serializers.SerializerMethodField()
 
     class Meta:
         model = EventSession
         fields = [
             'id', 'event', 'session_number', 'title', 'start_at', 'end_at',
             'room', 'room_name', 'instructor', 'instructor_name', 'instructor_image',
-            'staff_name', 'staff_image', 'status', 'created_at'
+            'staff_name', 'staff_image', 'is_instructor_unavailable', 'instructor_unavailability',
+            'status', 'created_at'
         ]
-        read_only_fields = ['id', 'room_name', 'instructor_name', 'instructor_image', 'staff_name', 'staff_image', 'created_at']
+        read_only_fields = [
+            'id', 'room_name', 'instructor_name', 'instructor_image',
+            'staff_name', 'staff_image', 'is_instructor_unavailable', 'instructor_unavailability',
+            'created_at'
+        ]
+
+    def _get_instructor_blackout(self, obj):
+        cache_attr = '_cached_instructor_blackout'
+        if not hasattr(obj, cache_attr):
+            from .services import find_staff_blackout_overlap
+            location = obj.event.location if getattr(obj, 'event', None) else None
+            setattr(obj, cache_attr, find_staff_blackout_overlap(obj.instructor, obj.start_at, obj.end_at, location=location))
+        return getattr(obj, cache_attr)
+
+    def get_is_instructor_unavailable(self, obj):
+        return self._get_instructor_blackout(obj) is not None
+
+    def get_instructor_unavailability(self, obj):
+        hit = self._get_instructor_blackout(obj)
+        if not hit:
+            return None
+        b_obj, b_start, b_end = hit
+        return {
+            "id": str(b_obj.id),
+            "weekday_or_date": b_obj.weekday_or_date,
+            "start_time": b_obj.start_time.isoformat(),
+            "end_time": b_obj.end_time.isoformat(),
+            "start_at": b_start.isoformat(),
+            "end_at": b_end.isoformat(),
+        }
 
     def get_instructor_name(self, obj):
         return _format_user_name(obj.instructor)

@@ -454,22 +454,13 @@ def check_staff_schedule_and_cooldown_conflict(
     location=None,
     exclude_session_id=None,
     exclude_appointment_id=None,
+    exclude_event_session_id=None,
     check_blackout: bool = True,
 ):
-    """
-    Checks whether assigning `staff` to a booking from `start_at` to `end_at` violates:
-    1. An active staff blackout / unavailability (`is_blackout=True`).
-    2. Direct overlap with an existing `ClassSession` or `Appointment`.
-    3. The tenant's configurable `staff_cooldown_minutes` buffer between consecutive
-       sessions and appointments (Session->Session, Session->Appointment,
-       Appointment->Session, Appointment->Appointment).
-
-    Returns a dictionary `{"type": ..., "detail": ...}` if a conflict exists, or `None` if valid.
-    """
     if not staff or not start_at or not end_at:
         return None
 
-    from .models import Appointment, ClassSession
+    from .models import Appointment, ClassSession, EventSession
 
     # 1. Check staff blackout / unavailability
     if check_blackout:
@@ -515,6 +506,22 @@ def check_staff_schedule_and_cooldown_conflict(
             "type": "appointment_overlap",
             "detail": (
                 "This staff member already has an appointment scheduled during the selected time. "
+                "Please select another time slot or assign a different staff member."
+            ),
+        }
+
+    event_sess_overlap_qs = EventSession.all_objects.filter(
+        instructor=staff,
+        start_at__lt=end_at,
+        end_at__gt=start_at,
+    ).exclude(status='cancelled').exclude(event__status='cancelled')
+    if exclude_event_session_id:
+        event_sess_overlap_qs = event_sess_overlap_qs.exclude(id=exclude_event_session_id)
+    if event_sess_overlap_qs.exists():
+        return {
+            "type": "event_session_overlap",
+            "detail": (
+                "This staff member is already assigned to an event session during the selected time. "
                 "Please select another time slot or assign a different staff member."
             ),
         }
@@ -848,25 +855,30 @@ def check_staff_availability_conflict(
         return
 
 
-def get_eligible_substitutes_for_session(session, request=None):
+def get_eligible_substitutes_for_window(
+    *,
+    tenant,
+    location,
+    start_at,
+    end_at,
+    current_staff_id=None,
+    exclude_session_id=None,
+    exclude_event_session_id=None,
+    request=None,
+):
     from django.db.models import Q
     from apps.users.models import User, UserRole
     from .models import StaffAvailability
 
-    tenant = getattr(session, 'tenant', None)
-    location = session.template.location if getattr(session, 'template', None) else None
     location_id = getattr(location, 'id', None)
-    start_at = session.start_at
-    end_at = session.end_at
-
     candidates_qs = User.objects.filter(
         tenant=tenant,
         role__in=[UserRole.TRAINER, UserRole.GYM_MANAGER, UserRole.GYM_OWNER],
         is_active=True,
     ).select_related('profile')
 
-    if session.staff_id:
-        candidates_qs = candidates_qs.exclude(id=session.staff_id)
+    if current_staff_id:
+        candidates_qs = candidates_qs.exclude(id=current_staff_id)
 
     if location_id:
         loc_candidates = candidates_qs.filter(
@@ -896,7 +908,8 @@ def get_eligible_substitutes_for_session(session, request=None):
             end_at=end_at,
             tenant=tenant,
             location=location,
-            exclude_session_id=session.id,
+            exclude_session_id=exclude_session_id,
+            exclude_event_session_id=exclude_event_session_id,
             check_blackout=True,
         )
         blackout_hit = find_staff_blackout_overlap(staff, start_at, end_at, location=location)
@@ -951,4 +964,29 @@ def get_eligible_substitutes_for_session(session, request=None):
 
     results.sort(key=lambda r: (not r["is_eligible"], not r["is_within_working_hours"], r["name"].lower()))
     return results
+
+
+def get_eligible_substitutes_for_session(session, request=None):
+    return get_eligible_substitutes_for_window(
+        tenant=getattr(session, 'tenant', None),
+        location=session.template.location if getattr(session, 'template', None) else None,
+        start_at=session.start_at,
+        end_at=session.end_at,
+        current_staff_id=session.staff_id,
+        exclude_session_id=session.id,
+        request=request,
+    )
+
+
+def get_eligible_substitutes_for_event_session(event_session, request=None):
+    event = getattr(event_session, 'event', None)
+    return get_eligible_substitutes_for_window(
+        tenant=getattr(event_session, 'tenant', None) or getattr(event, 'tenant', None),
+        location=getattr(event, 'location', None),
+        start_at=event_session.start_at,
+        end_at=event_session.end_at,
+        current_staff_id=event_session.instructor_id,
+        exclude_event_session_id=event_session.id,
+        request=request,
+    )
 
