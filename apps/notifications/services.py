@@ -619,6 +619,30 @@ class NotificationService:
                 DeliveryPolicy.PUSH_ONLY,
                 True,
             ),
+            'gym_backup_completed': (
+                'Weekly Gym Backup Ready',
+                'Your gym data backup is complete and ready to download.',
+                NotificationPriority.HIGH,
+                NotificationType.SYSTEM,
+                DeliveryPolicy.PUSH_AND_EMAIL,
+                True,
+            ),
+            'data_retention_reminder': (
+                'Upcoming Scheduled Data Deletion',
+                'Your scheduled gym data retention cleanup is approaching. Please download your latest backup.',
+                NotificationPriority.HIGH,
+                NotificationType.SYSTEM,
+                DeliveryPolicy.PUSH_AND_EMAIL,
+                True,
+            ),
+            'data_retention_completed': (
+                'Scheduled Data Retention Cleanup Complete',
+                'Expired gym records have been removed per your data retention policy. A safety backup was saved before deletion.',
+                NotificationPriority.HIGH,
+                NotificationType.SYSTEM,
+                DeliveryPolicy.PUSH_AND_EMAIL,
+                True,
+            ),
         }
 
         return DEFAULTS.get(

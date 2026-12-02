@@ -231,4 +231,37 @@ def check_expired_trials():
             logger.info(f"Subscription for tenant {sub.tenant.name} has expired from trial. Status set to past_due.")
             
     return f"Checked expired trials. Updated {count} subscriptions."
-        
+
+
+@shared_task(name='core.generate_single_gym_backup')
+def generate_single_gym_backup(tenant_id, trigger_type='manual', triggered_by_id=None):
+    from apps.core.data_retention_service import generate_gym_backup
+    from apps.users.models import User
+
+    tenant = Tenant.objects.get(id=tenant_id)
+    triggered_by = User.objects.filter(id=triggered_by_id).first() if triggered_by_id else None
+    backup = generate_gym_backup(tenant, trigger_type=trigger_type, triggered_by=triggered_by)
+    return str(backup.id)
+
+
+@shared_task(name='core.run_weekly_gym_backups')
+def run_weekly_gym_backups():
+    from apps.core.data_retention_service import generate_gym_backup
+    from apps.core.tenants.models import GymDataBackup
+
+    completed = 0
+    failed = 0
+    for tenant in Tenant.objects.filter(is_active=True):
+        try:
+            generate_gym_backup(tenant, trigger_type=GymDataBackup.TriggerType.WEEKLY)
+            completed += 1
+        except Exception:
+            failed += 1
+    return {'completed': completed, 'failed': failed}
+
+
+@shared_task(name='core.process_data_retention_reminders_and_deletions')
+def process_data_retention_reminders_and_deletions():
+    from apps.core.data_retention_service import process_all_tenants_data_retention
+
+    return process_all_tenants_data_retention()

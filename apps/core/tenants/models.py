@@ -7,6 +7,7 @@ SaaS architecture.
 """
 from django.db import models
 from django.conf import settings
+from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from django.core.validators import MinValueValidator
 from core_models.mixins.uuid_mixin import UUIDMixin
@@ -482,4 +483,101 @@ class AffiliatePointsTransaction(UUIDMixin, TimestampMixin):
     def __str__(self):
         sign = "+" if self.points >= 0 else ""
         return f"{self.affiliate.code}: {sign}{self.points} pts ({self.transaction_type})"
+
+
+class GymDataBackup(UUIDMixin, TimestampMixin):
+    class TriggerType(models.TextChoices):
+        WEEKLY = 'weekly', 'Weekly Scheduled'
+        MANUAL = 'manual', 'Manual'
+        PRE_DELETION = 'pre_deletion', 'Pre-Deletion Safety'
+
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'Pending'
+        PROCESSING = 'processing', 'Processing'
+        COMPLETED = 'completed', 'Completed'
+        FAILED = 'failed', 'Failed'
+
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name='data_backups')
+    trigger_type = models.CharField(max_length=20, choices=TriggerType.choices, default=TriggerType.MANUAL, db_index=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    file = models.FileField(upload_to='gym_backups/%Y/%m/', null=True, blank=True)
+    file_size_bytes = models.BigIntegerField(default=0)
+    record_counts = models.JSONField(default=dict, blank=True)
+    triggered_by = models.ForeignKey(
+        'users.User', on_delete=models.SET_NULL, null=True, blank=True, related_name='triggered_gym_backups'
+    )
+    completed_at = models.DateTimeField(null=True, blank=True)
+    error_message = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['tenant', 'trigger_type', 'created_at'], name='core_bk_tenant_type_idx'),
+        ]
+
+    def __str__(self):
+        return f"Backup {self.id} ({self.tenant.name} - {self.trigger_type} - {self.status})"
+
+
+class TenantDataRetentionPolicy(UUIDMixin, TimestampMixin):
+    tenant = models.OneToOneField(Tenant, on_delete=models.CASCADE, related_name='data_retention_policy')
+    is_enabled = models.BooleanField(default=True)
+    default_retention_days = models.PositiveIntegerField(default=90)
+    category_retention_days = models.JSONField(default=dict, blank=True)
+    keep_weekly_backups_count = models.PositiveIntegerField(default=4)
+    pre_deletion_backup_enabled = models.BooleanField(default=True)
+    next_deletion_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    last_deletion_at = models.DateTimeField(null=True, blank=True)
+    reminders_sent = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        verbose_name = 'Tenant Data Retention Policy'
+        verbose_name_plural = 'Tenant Data Retention Policies'
+
+    def get_retention_days(self, category: str) -> int:
+        overrides = self.category_retention_days or {}
+        if category in overrides and overrides[category] is not None:
+            try:
+                val = int(overrides[category])
+                if val > 0:
+                    return val
+            except (ValueError, TypeError):
+                pass
+        return max(1, int(self.default_retention_days or 90))
+
+    @classmethod
+    def get_or_create_for_tenant(cls, tenant):
+        from datetime import timedelta
+        policy, created = cls.objects.get_or_create(
+            tenant=tenant,
+            defaults={'next_deletion_at': timezone.now() + timedelta(days=90)},
+        )
+        if not policy.next_deletion_at:
+            policy.next_deletion_at = timezone.now() + timedelta(days=policy.default_retention_days or 90)
+            policy.save(update_fields=['next_deletion_at', 'updated_at'])
+        return policy
+
+    def __str__(self):
+        return f"Retention Policy: {self.tenant.name} ({self.default_retention_days}d)"
+
+
+class DataRetentionDeletionLog(UUIDMixin, TimestampMixin):
+    class Status(models.TextChoices):
+        COMPLETED = 'completed', 'Completed'
+        FAILED = 'failed', 'Failed'
+
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name='retention_deletion_logs')
+    policy = models.ForeignKey(TenantDataRetentionPolicy, on_delete=models.SET_NULL, null=True, blank=True, related_name='deletion_logs')
+    safety_backup = models.ForeignKey(GymDataBackup, on_delete=models.SET_NULL, null=True, blank=True, related_name='deletion_logs')
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.COMPLETED)
+    deleted_counts = models.JSONField(default=dict, blank=True)
+    total_deleted = models.PositiveIntegerField(default=0)
+    executed_at = models.DateTimeField(default=timezone.now)
+    error_message = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['-executed_at']
+
+    def __str__(self):
+        return f"DeletionLog {self.tenant.name} ({self.total_deleted} deleted)"
 

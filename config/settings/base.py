@@ -182,6 +182,14 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'retention.generate_all_weekly_insights',
         'schedule': crontab(day_of_week=1, hour=4, minute=0),  # Every Monday at 04:00 UTC
     },
+    'run-weekly-gym-backups': {
+        'task': 'core.run_weekly_gym_backups',
+        'schedule': crontab(day_of_week=0, hour=3, minute=0),
+    },
+    'process-data-retention-hourly': {
+        'task': 'core.process_data_retention_reminders_and_deletions',
+        'schedule': crontab(minute=15),
+    },
 }
 
 # Session Configuration
