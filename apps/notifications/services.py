@@ -595,6 +595,14 @@ class NotificationService:
                 DeliveryPolicy.PUSH_ONLY,
                 False,
             ),
+            'reported_post_deleted': (
+                'Your Post Was Deleted by Admin',
+                'Your reported post has been deleted by the admin.',
+                NotificationPriority.HIGH,
+                NotificationType.SOCIAL,
+                DeliveryPolicy.PUSH_ONLY,
+                True,
+            ),
         }
 
         return DEFAULTS.get(

@@ -537,3 +537,42 @@ class SocialBlockAndReportTestCase(TestCase):
         self.assertIsNone(report2.post)
         self.assertTrue(bool(report2.post_snapshot))
         self.assertEqual(report2.post_snapshot.get('caption'), "User B meal prep post")
+
+        from apps.notifications.models import NotificationInbox
+        notif = NotificationInbox.all_objects.filter(
+            recipient=self.client_b,
+            action_payload__activity_type='reported_post_deleted',
+        ).first()
+        self.assertIsNotNone(notif)
+        self.assertIn("deleted by the admin", notif.body.lower())
+        self.assertEqual(notif.action_payload.get('report_id'), str(report2.id))
+        self.assertFalse(
+            NotificationInbox.all_objects.filter(
+                recipient=self.client_c,
+                action_payload__activity_type='reported_post_deleted',
+            ).exists()
+        )
+
+    def test_admin_direct_delete_of_reported_post_notifies_post_owner(self):
+        from apps.notifications.models import NotificationInbox
+        report = PostReport.objects.create(
+            reporter=self.client_b,
+            reported_user=self.client_a,
+            post=self.post_a,
+            reason=PostReport.ReportReason.INAPPROPRIATE,
+            tenant=self.tenant,
+        )
+        post_destroy = PostViewSet.as_view({'delete': 'destroy'})
+        req_del = self.factory.delete(f'/api/v1/socialnetwork/posts/{self.post_a.id}/')
+        req_del.tenant = self.tenant
+        force_authenticate(req_del, user=self.gym_owner)
+        resp = post_destroy(req_del, pk=self.post_a.id)
+        self.assertEqual(resp.status_code, 204)
+
+        notif = NotificationInbox.all_objects.filter(
+            recipient=self.client_a,
+            action_payload__activity_type='reported_post_deleted',
+        ).first()
+        self.assertIsNotNone(notif)
+        self.assertIn("deleted by the admin", notif.body.lower())
+        self.assertEqual(notif.action_payload.get('report_id'), str(report.id))

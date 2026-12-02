@@ -1380,7 +1380,22 @@ class PollAPIView(viewsets.ModelViewSet):
                 {"error": "You do not have permission to delete this poll."},
                 status=status.HTTP_403_FORBIDDEN
             )
+        report = None
+        if poll.user_id != request.user.id and is_admin_user(request.user):
+            report = PostReport.objects.filter(poll=poll).order_by('-created_at').first()
+        owner = poll.user
+        poll_id = poll.id
+        tenant = getattr(request, 'tenant', None) or getattr(owner, 'tenant', None)
         self.perform_destroy(poll)
+        if report:
+            _notify_reported_content_deleted(
+                recipient=owner,
+                tenant=report.tenant or tenant,
+                content_type='poll',
+                entity_id=poll_id,
+                report_id=report.id,
+                reason_display=report.get_reason_display(),
+            )
         return Response(
             {"message": "Poll deleted successfully."},
             status=status.HTTP_204_NO_CONTENT
@@ -2174,7 +2189,22 @@ class PostViewSet(viewsets.ModelViewSet):
         post = self.get_object()
         if post.user_id != request.user.id and not is_admin_user(request.user):
             return format_error_response('You do not have permission to delete this post.', status_code=status.HTTP_403_FORBIDDEN)
+        report = None
+        if post.user_id != request.user.id and is_admin_user(request.user):
+            report = PostReport.objects.filter(post=post).order_by('-created_at').first()
+        owner = post.user
+        post_id = post.id
+        tenant = getattr(request, 'tenant', None) or getattr(owner, 'tenant', None)
         post.delete()
+        if report:
+            _notify_reported_content_deleted(
+                recipient=owner,
+                tenant=report.tenant or tenant,
+                content_type='post',
+                entity_id=post_id,
+                report_id=report.id,
+                reason_display=report.get_reason_display(),
+            )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=True, methods=['post'])
@@ -2770,6 +2800,13 @@ class AdminPostReportViewSet(viewsets.ModelViewSet):
         report.reviewed_at = timezone.now()
 
         if action_type in ['delete_post', 'delete_poll']:
+            content_type = 'poll' if (action_type == 'delete_poll' or report.poll_id) else 'post'
+            owner = (
+                (report.post.user if report.post else None)
+                or (report.poll.user if report.poll else None)
+                or report.reported_user
+            )
+            deleted_entity_id = report.post_id or report.poll_id or report.id
             if report.post:
                 report.post.delete()
                 report.post = None
@@ -2778,6 +2815,15 @@ class AdminPostReportViewSet(viewsets.ModelViewSet):
                 report.poll = None
             report.status = PostReport.ReportStatus.RESOLVED
             report.action_taken = PostReport.ReportAction.POST_DELETED
+            _notify_reported_content_deleted(
+                recipient=owner,
+                tenant=report.tenant or getattr(owner, 'tenant', None) or getattr(request.user, 'tenant', None),
+                content_type=content_type,
+                entity_id=deleted_entity_id,
+                report_id=report.id,
+                reason_display=report.get_reason_display(),
+                admin_notes=admin_notes,
+            )
 
         elif action_type in ['hide_post', 'hide_poll']:
             if report.post:
@@ -2847,3 +2893,59 @@ class AdminPostReportViewSet(viewsets.ModelViewSet):
 
         report.save()
         return Response(AdminPostReportSerializer(report, context={'request': request}).data, status=status.HTTP_200_OK)
+
+
+def _notify_reported_content_deleted(
+    *,
+    recipient,
+    tenant,
+    content_type='post',
+    entity_id=None,
+    report_id=None,
+    reason_display='',
+    admin_notes='',
+):
+    if not recipient:
+        return
+    if not tenant:
+        from apps.core.tenants.models import Tenant
+        tenant = getattr(recipient, 'tenant', None) or Tenant.objects.first()
+    if not tenant:
+        return
+
+    label = 'Poll' if content_type == 'poll' else 'Post'
+    title = f"Your {label} Was Deleted by Admin"
+    body = f"Your reported {content_type} has been deleted by the admin."
+    if reason_display:
+        body = f"Your reported {content_type} ({reason_display}) has been deleted by the admin."
+    if admin_notes:
+        body = f"{body} Note from admin: {admin_notes}"
+
+    try:
+        from apps.notifications.events import NotificationEvent
+        from apps.notifications.services import NotificationService
+
+        NotificationService.handle_event(
+            NotificationEvent(
+                tenant_id=tenant.id,
+                recipient_id=recipient.id,
+                entity_id=entity_id or report_id,
+                event_type='reported_post_deleted',
+                context_data={
+                    'title': title,
+                    'body': body,
+                    'notification_type': 'SOCIAL',
+                    'priority': 'HIGH',
+                    'activity_type': 'reported_post_deleted',
+                    'entity_type': content_type,
+                    'post_id': str(entity_id) if content_type == 'post' and entity_id else None,
+                    'poll_id': str(entity_id) if content_type == 'poll' and entity_id else None,
+                    'report_id': str(report_id) if report_id else None,
+                    'reason': reason_display,
+                    'admin_notes': admin_notes,
+                    'idempotency_key': f"reported_post_deleted:{recipient.id}:{entity_id or report_id}:{timezone.now().timestamp()}",
+                },
+            )
+        )
+    except Exception:
+        pass
