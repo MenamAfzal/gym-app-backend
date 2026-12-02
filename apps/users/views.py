@@ -397,7 +397,11 @@ class UserViewSet(viewsets.ModelViewSet):
         if user_id:
             queryset = queryset.filter(id=user_id)
  
-        location_param = request.query_params.get('location') or request.query_params.get('location_id')
+        location_param = (
+            request.query_params.get('location')
+            or request.query_params.get('location_id')
+            or request.query_params.get('locationId')
+        )
         if location_param:
             from django.db.models import Q
             queryset = queryset.filter(
@@ -448,10 +452,12 @@ class UserViewSet(viewsets.ModelViewSet):
             for sl in staff_locs:
                 staff_locs_map.setdefault(sl.staff_id, []).append(sl)
                 
-            # Fetch availabilities
-            avails = StaffAvailability.objects.filter(staff_id__in=user_ids).select_related('location')
+            avails_qs = StaffAvailability.objects.filter(staff_id__in=user_ids).select_related('location')
+            if location_param:
+                from django.db.models import Q
+                avails_qs = avails_qs.filter(Q(location_id=location_param) | Q(location__isnull=True))
             avails_map = {}
-            for a in avails:
+            for a in avails_qs:
                 avails_map.setdefault(a.staff_id, []).append(a)
                 
             # Fetch class sessions
@@ -531,8 +537,17 @@ class UserViewSet(viewsets.ModelViewSet):
             
             serializer = ClientDetailedSchedulingSerializer(user)
         else:
+            location_param = (
+                request.query_params.get('location')
+                or request.query_params.get('location_id')
+                or request.query_params.get('locationId')
+            )
+            avails_qs = StaffAvailability.objects.filter(staff=user).select_related('location')
+            if location_param:
+                from django.db.models import Q
+                avails_qs = avails_qs.filter(Q(location_id=location_param) | Q(location__isnull=True))
             user.prefetched_staff_locations = list(StaffLocation.objects.filter(staff=user).select_related('location'))
-            user.prefetched_availabilities = list(StaffAvailability.objects.filter(staff=user).select_related('location'))
+            user.prefetched_availabilities = list(avails_qs)
             user.prefetched_sessions = list(ClassSession.objects.filter(staff=user).select_related('template', 'template__location', 'room'))
             user.prefetched_provider_appointments = list(Appointment.objects.filter(provider=user).select_related('client', 'client__profile', 'location', 'room'))
             user.prefetched_assigned_clients = list(StaffClientAssignment.objects.filter(staff=user).select_related('client', 'client__profile'))

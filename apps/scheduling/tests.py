@@ -2731,60 +2731,87 @@ class CrossMidnightStaffAvailabilityTests(TestCase):
         self.assertEqual(start_hours, [21, 22, 1, 2])
 
     def test_different_staff_and_locations_have_independent_schedules(self):
-        """
-        Verify:
-        1. The same staff member can have separate availability schedules at different locations.
-        2. Different staff members at the same location can have identical availability schedules without conflict.
-        """
-        # Trainer 1 at Boston Location: Monday 21:00 -> 03:00
-        res_t1_loc1 = self.client.post(
+        from apps.scheduling.models import StaffLocation
+        StaffLocation.objects.create(tenant=self.tenant, staff=self.trainer1, location=self.loc_boston)
+        StaffLocation.objects.create(tenant=self.tenant, staff=self.trainer1, location=self.loc_cambridge)
+
+        res_t1_boston = self.client.post(
             '/api/v1/scheduling/staff-availability/',
             {
                 "staff": str(self.trainer1.id),
                 "location": str(self.loc_boston.id),
                 "weekday_or_date": "Monday",
-                "start_time": "21:00:00",
-                "end_time": "03:00:00",
+                "start_time": "09:00:00",
+                "end_time": "13:00:00",
                 "is_blackout": False,
             },
             format='json',
             HTTP_X_TENANT_ID=str(self.tenant.id),
         )
-        self.assertEqual(res_t1_loc1.status_code, 201)
+        self.assertEqual(res_t1_boston.status_code, 201)
 
-        # Trainer 1 at Cambridge Location: Monday 21:00 -> 03:00 (separate location -> allowed!)
-        res_t1_loc2 = self.client.post(
+        res_t1_overlap_other_loc = self.client.post(
             '/api/v1/scheduling/staff-availability/',
             {
                 "staff": str(self.trainer1.id),
                 "location": str(self.loc_cambridge.id),
                 "weekday_or_date": "Monday",
-                "start_time": "21:00:00",
-                "end_time": "03:00:00",
+                "start_time": "09:00:00",
+                "end_time": "10:00:00",
                 "is_blackout": False,
             },
             format='json',
             HTTP_X_TENANT_ID=str(self.tenant.id),
         )
-        self.assertEqual(res_t1_loc2.status_code, 201)
+        self.assertEqual(res_t1_overlap_other_loc.status_code, 400)
+        self.assertIn(self.loc_boston.name, str(res_t1_overlap_other_loc.data))
 
-        # Trainer 2 at Boston Location: Monday 21:00 -> 03:00 (different staff -> allowed!)
-        res_t2_loc1 = self.client.post(
+        res_t1_exact_other_loc = self.client.post(
+            '/api/v1/scheduling/staff-availability/',
+            {
+                "staff": str(self.trainer1.id),
+                "location": str(self.loc_cambridge.id),
+                "weekday_or_date": "Monday",
+                "start_time": "09:00:00",
+                "end_time": "13:00:00",
+                "is_blackout": False,
+            },
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_t1_exact_other_loc.status_code, 400)
+        self.assertIn(self.loc_boston.name, str(res_t1_exact_other_loc.data))
+
+        res_t1_cambridge = self.client.post(
+            '/api/v1/scheduling/staff-availability/',
+            {
+                "staff": str(self.trainer1.id),
+                "location": str(self.loc_cambridge.id),
+                "weekday_or_date": "Monday",
+                "start_time": "14:00:00",
+                "end_time": "18:00:00",
+                "is_blackout": False,
+            },
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_t1_cambridge.status_code, 201)
+
+        res_t2_boston = self.client.post(
             '/api/v1/scheduling/staff-availability/',
             {
                 "staff": str(self.trainer2.id),
                 "location": str(self.loc_boston.id),
                 "weekday_or_date": "Monday",
-                "start_time": "21:00:00",
-                "end_time": "03:00:00",
+                "start_time": "09:00:00",
+                "end_time": "13:00:00",
                 "is_blackout": False,
             },
             format='json',
             HTTP_X_TENANT_ID=str(self.tenant.id),
         )
-        self.assertEqual(res_t2_loc1.status_code, 201)
+        self.assertEqual(res_t2_boston.status_code, 201)
 
-        # Filtering GET /api/v1/scheduling/staff-availability/ by staff and location returns only matching record
         list_boston = self.client.get(
             f'/api/v1/scheduling/staff-availability/?staff={self.trainer1.id}&location={self.loc_boston.id}',
             HTTP_X_TENANT_ID=str(self.tenant.id),
@@ -2793,6 +2820,35 @@ class CrossMidnightStaffAvailabilityTests(TestCase):
         results = list_boston.data['results'] if isinstance(list_boston.data, dict) else list_boston.data
         self.assertEqual(len(results), 1)
         self.assertEqual(str(results[0]['location']), str(self.loc_boston.id))
+
+        appt_boston = self.client.get(
+            f'/api/v1/scheduling/appointments/availability/?provider={self.trainer1.id}&location={self.loc_boston.id}',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(appt_boston.status_code, 200)
+        boston_slots = appt_boston.data['availability']
+        self.assertTrue(len(boston_slots) > 0)
+        self.assertTrue(all(s['location'] == str(self.loc_boston.id) for s in boston_slots))
+        self.assertTrue(all(s['location_name'] == self.loc_boston.name for s in boston_slots))
+        self.assertTrue(all(9 <= s['start_at'].hour < 13 for s in boston_slots))
+
+        staff_detail_boston = self.client.get(
+            f'/api/v1/users/profiles/{self.trainer1.id}/detailed-scheduling/?location={self.loc_boston.id}',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(staff_detail_boston.status_code, 200)
+        self.assertEqual(len(staff_detail_boston.data['availabilities']), 1)
+        self.assertEqual(staff_detail_boston.data['availabilities'][0]['location'], str(self.loc_boston.id))
+
+        staff_list_cambridge = self.client.get(
+            f'/api/v1/users/profiles/staff-detailed-scheduling/?location={self.loc_cambridge.id}&id={self.trainer1.id}',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(staff_list_cambridge.status_code, 200)
+        staff_items = staff_list_cambridge.data.get('results', staff_list_cambridge.data)
+        self.assertEqual(len(staff_items), 1)
+        self.assertEqual(len(staff_items[0]['availabilities']), 1)
+        self.assertEqual(staff_items[0]['availabilities'][0]['location'], str(self.loc_cambridge.id))
 
     def test_block_assigning_or_substituting_trainer_with_active_blackout_and_filter_by_is_blackout_and_date(self):
         """

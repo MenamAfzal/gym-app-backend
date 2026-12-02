@@ -205,68 +205,25 @@ class StaffAvailabilitySerializer(serializers.ModelSerializer):
         start_time = attrs.get('start_time', getattr(self.instance, 'start_time', None))
         end_time = attrs.get('end_time', getattr(self.instance, 'end_time', None))
         if start_time is not None and end_time is not None and start_time == end_time:
-            raise serializers.ValidationError({
-                "end_time": "Start time and end time cannot be equal."
-            })
+            raise serializers.ValidationError({"end_time": "Start time and end time cannot be equal."})
 
         request = self.context.get('request')
         request_user = getattr(request, 'user', None) if request else None
-        target_staff = (
-            attrs.get('staff')
-            or getattr(self.instance, 'staff', None)
-            or request_user
-        )
+        target_staff = attrs.get('staff') or getattr(self.instance, 'staff', None) or request_user
         weekday_or_date = attrs.get('weekday_or_date', getattr(self.instance, 'weekday_or_date', None))
         is_blackout = attrs.get('is_blackout', getattr(self.instance, 'is_blackout', False))
         location = attrs.get('location', getattr(self.instance, 'location', None))
 
-        if target_staff and weekday_or_date and start_time is not None and end_time is not None:
-            from .services import availability_records_overlap
-
-            existing_qs = StaffAvailability.all_objects.filter(
-                staff=target_staff,
-                is_blackout=is_blackout,
-            )
-            if location is not None:
-                loc_id = getattr(location, 'id', location)
-                existing_qs = existing_qs.filter(location_id=loc_id)
-            else:
-                existing_qs = existing_qs.filter(location__isnull=True)
-
-            if self.instance and getattr(self.instance, 'pk', None):
-                existing_qs = existing_qs.exclude(pk=self.instance.pk)
-
-            cleaned_day = str(weekday_or_date).strip()
-
-            # 1. Exact duplicate check
-            if existing_qs.filter(
-                weekday_or_date__iexact=cleaned_day,
-                start_time=start_time,
-                end_time=end_time,
-            ).exists():
-                slot_type = "blackout" if is_blackout else "availability"
-                raise serializers.ValidationError({
-                    "detail": (
-                        f"Duplicate {slot_type}: This staff member already has a schedule from "
-                        f"{start_time.strftime('%I:%M %p')} to {end_time.strftime('%I:%M %p')} on {weekday_or_date}."
-                    )
-                })
-
-            # 2. Cross-midnight & same-day overlapping time window check
-            for existing in existing_qs:
-                if availability_records_overlap(
-                    cleaned_day, start_time, end_time,
-                    existing.weekday_or_date, existing.start_time, existing.end_time,
-                ):
-                    slot_type = "blackout" if is_blackout else "availability"
-                    raise serializers.ValidationError({
-                        "detail": (
-                            f"Overlapping {slot_type}: This staff member already has a schedule from "
-                            f"{existing.start_time.strftime('%I:%M %p')} to {existing.end_time.strftime('%I:%M %p')} "
-                            f"on {existing.weekday_or_date} which overlaps with "
-                            f"{start_time.strftime('%I:%M %p')} - {end_time.strftime('%I:%M %p')} on {weekday_or_date}."
-                        )
-                    })
+        from .services import validate_staff_availability_overlap
+        validate_staff_availability_overlap(
+            staff=target_staff,
+            weekday_or_date=weekday_or_date,
+            start_time=start_time,
+            end_time=end_time,
+            is_blackout=is_blackout,
+            location=location,
+            exclude_pk=getattr(self.instance, 'pk', None) if self.instance else None,
+        )
 
         return attrs
 

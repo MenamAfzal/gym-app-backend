@@ -470,7 +470,11 @@ class StaffLocationViewSet(viewsets.ModelViewSet):
             if manager_loc_ids is not None:
                 qs = qs.filter(location_id__in=manager_loc_ids)
 
-        location_id = self.request.query_params.get('location') or self.request.query_params.get('location_id')
+        location_id = (
+            self.request.query_params.get('location')
+            or self.request.query_params.get('location_id')
+            or self.request.query_params.get('locationId')
+        )
         if location_id:
             qs = qs.filter(location_id=location_id)
         staff_id = self.request.query_params.get('staff') or self.request.query_params.get('staff_id')
@@ -521,7 +525,11 @@ class StaffAvailabilityViewSet(viewsets.ModelViewSet):
         staff_id = self.request.query_params.get('staff') or self.request.query_params.get('staff_id')
         if staff_id:
             qs = qs.filter(staff_id=staff_id)
-        location_id = self.request.query_params.get('location') or self.request.query_params.get('location_id')
+        location_id = (
+            self.request.query_params.get('location')
+            or self.request.query_params.get('location_id')
+            or self.request.query_params.get('locationId')
+        )
         if location_id:
             qs = qs.filter(location_id=location_id)
 
@@ -1949,7 +1957,11 @@ class AppointmentViewSet(viewsets.ModelViewSet):
             return Response({"detail": "provider query param required."}, status=400)
         
         provider = get_object_or_404(User, id=provider_id, role__in=['trainer', 'gym_owner', 'gym_manager'])
-        location_id = request.query_params.get('location') or request.query_params.get('location_id')
+        location_id = (
+            request.query_params.get('location')
+            or request.query_params.get('location_id')
+            or request.query_params.get('locationId')
+        )
 
         raw_duration = (
             request.query_params.get('duration_min')
@@ -1967,7 +1979,7 @@ class AppointmentViewSet(viewsets.ModelViewSet):
         today = timezone.now().date()
         slots = []
 
-        availabilities_qs = StaffAvailability.objects.filter(staff=provider, is_blackout=False)
+        availabilities_qs = StaffAvailability.objects.filter(staff=provider, is_blackout=False).select_related('location')
         blackouts_qs = StaffAvailability.objects.filter(staff=provider, is_blackout=True)
         if location_id:
             availabilities_qs = availabilities_qs.filter(Q(location_id=location_id) | Q(location__isnull=True))
@@ -2053,6 +2065,7 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                                 "end_at": slot_end,
                                 "duration_min": int(step_delta.total_seconds() // 60),
                                 "location": str(avail.location_id) if avail.location_id else None,
+                                "location_name": avail.location.name if avail.location_id else None,
                             })
 
                     slot_start += step_delta

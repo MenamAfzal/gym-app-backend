@@ -561,6 +561,71 @@ def check_staff_schedule_and_cooldown_conflict(
     return None
 
 
+def validate_staff_availability_overlap(
+    *,
+    staff,
+    weekday_or_date: str,
+    start_time,
+    end_time,
+    is_blackout: bool = False,
+    location=None,
+    exclude_pk=None,
+):
+    if not staff or not weekday_or_date or start_time is None or end_time is None:
+        return
+
+    from django.db.models import Q
+    from rest_framework.exceptions import ValidationError as DRFValidationError
+    from .models import StaffAvailability
+
+    if start_time == end_time:
+        raise DRFValidationError({"end_time": "Start time and end time cannot be equal."})
+
+    existing_qs = StaffAvailability.all_objects.filter(
+        staff=staff,
+        is_blackout=is_blackout,
+    ).select_related('location')
+
+    if is_blackout and location is not None:
+        loc_id = getattr(location, 'id', location)
+        existing_qs = existing_qs.filter(Q(location_id=loc_id) | Q(location__isnull=True))
+
+    if exclude_pk:
+        existing_qs = existing_qs.exclude(pk=exclude_pk)
+
+    cleaned_day = str(weekday_or_date).strip()
+    slot_type = "blackout" if is_blackout else "availability"
+
+    duplicate = existing_qs.filter(
+        weekday_or_date__iexact=cleaned_day,
+        start_time=start_time,
+        end_time=end_time,
+    ).first()
+    if duplicate:
+        loc_suffix = f" at {duplicate.location.name}" if getattr(duplicate, 'location', None) else ""
+        raise DRFValidationError({
+            "detail": (
+                f"Duplicate {slot_type}: This staff member already has a schedule{loc_suffix} from "
+                f"{start_time.strftime('%I:%M %p')} to {end_time.strftime('%I:%M %p')} on {weekday_or_date}."
+            )
+        })
+
+    for existing in existing_qs:
+        if availability_records_overlap(
+            cleaned_day, start_time, end_time,
+            existing.weekday_or_date, existing.start_time, existing.end_time,
+        ):
+            loc_suffix = f" at {existing.location.name}" if getattr(existing, 'location', None) else ""
+            raise DRFValidationError({
+                "detail": (
+                    f"Overlapping {slot_type}: This staff member already has a schedule{loc_suffix} from "
+                    f"{existing.start_time.strftime('%I:%M %p')} to {existing.end_time.strftime('%I:%M %p')} "
+                    f"on {existing.weekday_or_date} which overlaps with "
+                    f"{start_time.strftime('%I:%M %p')} - {end_time.strftime('%I:%M %p')} on {weekday_or_date}."
+                )
+            })
+
+
 def check_staff_availability_conflict(
     *,
     staff,
@@ -572,15 +637,6 @@ def check_staff_availability_conflict(
     action: str = 'create',
     current_instance=None,
 ):
-    """
-    Validates whether creating, updating, or deleting a staff availability window:
-    1. Has equal start_time and end_time (rejected).
-    2. Duplicates or overlaps an existing availability/blackout window for the same staff and location.
-    3. Conflicts with any upcoming active 1-on-1 appointments or class sessions for the staff
-       (including appointments/classes falling on the following-day portion of a cross-midnight interval).
-
-    Raises rest_framework.exceptions.ValidationError if a conflict is detected.
-    """
     if not staff:
         return
 
@@ -593,73 +649,36 @@ def check_staff_availability_conflict(
         getattr(current_instance, 'location_id', None) if current_instance else None
     )
 
-    # 1. If deleting an existing blackout, that only expands availability — always allowed.
     if action == 'delete' and current_instance and current_instance.is_blackout:
         return
 
-    # 2. Validate start_time != end_time and check duplicate / overlapping windows
-    if action in ('create', 'update') and weekday_or_date and start_time is not None and end_time is not None:
-        if start_time == end_time:
-            raise DRFValidationError({
-                "end_time": "Start time and end time cannot be equal."
-            })
-
-        existing_qs = StaffAvailability.all_objects.filter(
+    if action in ('create', 'update'):
+        validate_staff_availability_overlap(
             staff=staff,
-            is_blackout=is_blackout,
-        )
-        if location_id is not None:
-            existing_qs = existing_qs.filter(location_id=location_id)
-        else:
-            existing_qs = existing_qs.filter(location__isnull=True)
-
-        if current_instance and getattr(current_instance, 'pk', None):
-            existing_qs = existing_qs.exclude(pk=current_instance.pk)
-
-        cleaned_day = str(weekday_or_date).strip()
-
-        # Exact duplicate check
-        if existing_qs.filter(
-            weekday_or_date__iexact=cleaned_day,
+            weekday_or_date=weekday_or_date,
             start_time=start_time,
             end_time=end_time,
-        ).exists():
-            slot_type = "blackout" if is_blackout else "availability"
-            raise DRFValidationError({
-                "detail": (
-                    f"Duplicate {slot_type}: This staff member already has a schedule from "
-                    f"{start_time.strftime('%I:%M %p')} to {end_time.strftime('%I:%M %p')} on {weekday_or_date}."
-                )
-            })
+            is_blackout=is_blackout,
+            location=location_id,
+            exclude_pk=getattr(current_instance, 'pk', None) if current_instance else None,
+        )
 
-        # Cross-midnight & same-day interval overlap check across existing records of the same kind (weekday or date)
-        for existing in existing_qs:
-            if availability_records_overlap(
-                cleaned_day, start_time, end_time,
-                existing.weekday_or_date, existing.start_time, existing.end_time,
-            ):
-                slot_type = "blackout" if is_blackout else "availability"
-                raise DRFValidationError({
-                    "detail": (
-                        f"Overlapping {slot_type}: This staff member already has a schedule from "
-                        f"{existing.start_time.strftime('%I:%M %p')} to {existing.end_time.strftime('%I:%M %p')} "
-                        f"on {existing.weekday_or_date} which overlaps with "
-                        f"{start_time.strftime('%I:%M %p')} - {end_time.strftime('%I:%M %p')} on {weekday_or_date}."
-                    )
-                })
-
-    # 3. If creating normal availability (non-blackout), that only adds availability — no appointment conflict.
     if action == 'create' and not is_blackout:
         return
 
-    # Fetch active upcoming appointments and class sessions for this staff member
+    check_location_id = (
+        getattr(current_instance, 'location_id', None)
+        if action in ('update', 'delete') and not is_blackout and current_instance
+        else location_id
+    )
+
     appts_qs = Appointment.all_objects.filter(
         provider=staff,
         status='scheduled',
         start_at__gte=now,
     ).select_related('client', 'client__profile', 'location')
-    if location_id is not None:
-        appts_qs = appts_qs.filter(location_id=location_id)
+    if check_location_id is not None:
+        appts_qs = appts_qs.filter(location_id=check_location_id)
     appointments = list(appts_qs)
 
     sessions_qs = ClassSession.all_objects.filter(
@@ -667,8 +686,8 @@ def check_staff_availability_conflict(
         status='scheduled',
         start_at__gte=now,
     ).select_related('template', 'template__location')
-    if location_id is not None:
-        sessions_qs = sessions_qs.filter(template__location_id=location_id)
+    if check_location_id is not None:
+        sessions_qs = sessions_qs.filter(template__location_id=check_location_id)
     class_sessions = list(sessions_qs)
 
     if not appointments and not class_sessions:
