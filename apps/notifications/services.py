@@ -643,6 +643,38 @@ class NotificationService:
                 DeliveryPolicy.PUSH_AND_EMAIL,
                 True,
             ),
+            'payout_requested': (
+                'New Payout Request Submitted',
+                'A gym owner has requested a payout for review.',
+                NotificationPriority.HIGH,
+                NotificationType.PAYMENT,
+                DeliveryPolicy.PUSH_AND_EMAIL,
+                True,
+            ),
+            'payout_approved': (
+                'Payout Approved & Sent',
+                'Your payout request has been approved and transferred via Stripe.',
+                NotificationPriority.HIGH,
+                NotificationType.PAYMENT,
+                DeliveryPolicy.PUSH_AND_EMAIL,
+                True,
+            ),
+            'payout_rejected': (
+                'Payout Request Rejected',
+                'Your payout request was rejected by the platform admin.',
+                NotificationPriority.HIGH,
+                NotificationType.PAYMENT,
+                DeliveryPolicy.PUSH_AND_EMAIL,
+                True,
+            ),
+            'payout_failed': (
+                'Payout Transfer Failed',
+                'Your approved payout could not be transferred via Stripe.',
+                NotificationPriority.HIGH,
+                NotificationType.PAYMENT,
+                DeliveryPolicy.PUSH_AND_EMAIL,
+                True,
+            ),
         }
 
         return DEFAULTS.get(

@@ -33,9 +33,18 @@ from apps.payments.checkout_dashboard_views import (
     WidgetPreviewView,
 )
 
+from apps.payments.payout_views import (
+    AdminPayoutReviewViewSet,
+    StripeConnectDashboardLinkView,
+    StripeConnectStatusView,
+    TenantPayoutBalanceView,
+    TenantPayoutRequestView,
+)
+
 router = DefaultRouter()
 router.register(r'tenant-ledgers', TenantLedgerViewSet, basename='tenant-ledger')
 router.register(r'platform-ledgers', PlatformLedgerViewSet, basename='platform-ledger')
+router.register(r'admin/payouts', AdminPayoutReviewViewSet, basename='admin-payout-reviews')
 
 urlpatterns = [
     path('', include(router.urls)),
@@ -45,6 +54,8 @@ urlpatterns = [
     # ------------------------------------------------------------------ #
     path('webhook/stripe/', stripe_webhook, name='stripe-webhook'),
     path('connect/', StripeConnectOnboardingView.as_view(), name='stripe-connect-onboarding'),
+    path('connect/status/', StripeConnectStatusView.as_view(), name='stripe-connect-status'),
+    path('connect/dashboard-link/', StripeConnectDashboardLinkView.as_view(), name='stripe-connect-dashboard-link'),
     path('trigger-payout/', TriggerPayoutView.as_view(), name='trigger-payout'),
 
     path(
@@ -118,6 +129,16 @@ urlpatterns = [
         'tenant/payouts/',
         TenantPayoutListView.as_view(),
         name='tenant-payouts',
+    ),
+    path(
+        'tenant/payouts/balance/',
+        TenantPayoutBalanceView.as_view(),
+        name='tenant-payouts-balance',
+    ),
+    path(
+        'tenant/payouts/request/',
+        TenantPayoutRequestView.as_view(),
+        name='tenant-payouts-request',
     ),
     path(
         'platform/finance/tenants/',

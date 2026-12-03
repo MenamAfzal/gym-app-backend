@@ -51,6 +51,7 @@ class LedgerService:
             amount_gross=amount_gross,
             platform_fee=platform_fee,
             amount_net=amount_net,
+            currency=(getattr(tenant, 'currency', None) or 'usd').lower(),
             description=description,
             type=tx_type,
             status=PlatformLedger.StatusChoices.PENDING

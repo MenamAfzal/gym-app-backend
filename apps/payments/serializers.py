@@ -12,10 +12,37 @@ class PlatformLedgerSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at']
 
 class TenantPayoutSerializer(serializers.ModelSerializer):
+    tenant_name = serializers.CharField(source='tenant.name', read_only=True)
+    requested_by_email = serializers.CharField(source='requested_by.email', read_only=True, default=None)
+    reviewed_by_email = serializers.CharField(source='reviewed_by.email', read_only=True, default=None)
+    ledger_entries_count = serializers.SerializerMethodField()
+
     class Meta:
         model = TenantPayout
-        fields = ['id', 'tenant', 'amount', 'currency', 'status', 'stripe_payout_id', 'created_at']
-        read_only_fields = ['id', 'created_at']
+        fields = [
+            'id',
+            'tenant',
+            'tenant_name',
+            'amount',
+            'currency',
+            'status',
+            'stripe_payout_id',
+            'requested_by',
+            'requested_by_email',
+            'reviewed_by',
+            'reviewed_by_email',
+            'reviewed_at',
+            'paid_at',
+            'notes',
+            'rejection_reason',
+            'failure_reason',
+            'ledger_entries_count',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+    def get_ledger_entries_count(self, obj):
+        return PlatformLedger.all_objects.filter(payout=obj).count()
 
 class TenantSubscriptionSerializer(serializers.ModelSerializer):
     class Meta:
