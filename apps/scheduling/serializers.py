@@ -294,6 +294,8 @@ class ClassSessionSerializer(serializers.ModelSerializer):
     blocked_spots = serializers.JSONField(required=False, default=list)
     end_at = serializers.DateTimeField(required=False, allow_null=True)
     capacity = serializers.IntegerField(required=False, allow_null=True, min_value=1)
+    credit_cost = serializers.IntegerField(required=False, allow_null=True, min_value=1)
+    effective_credit_cost = serializers.SerializerMethodField()
 
     class Meta:
         model = ClassSession
@@ -302,14 +304,15 @@ class ClassSessionSerializer(serializers.ModelSerializer):
             'location_id', 'location_name', 'recurrence_rule', 'room', 'room_name',
             'layout', 'layout_name', 'layout_version', 'blocked_spots',
             'staff', 'staff_name', 'staff_email', 'staff_image',
-            'start_at', 'end_at', 'capacity', 'status', 'is_full',
+            'start_at', 'end_at', 'capacity', 'credit_cost', 'effective_credit_cost',
+            'status', 'is_full',
             'booked_count', 'waitlist_count', 'bookings', 'user_booking_status', 'user_waitlist_id',
             'created_at'
         ]
         read_only_fields = [
             'id', 'template_name', 'description', 'duration_min', 'category', 'intensity',
             'location_id', 'location_name', 'room_name', 'layout_name', 'staff_name', 'staff_email', 'staff_image',
-            'is_full', 'booked_count', 'waitlist_count', 'bookings', 'user_booking_status', 'user_waitlist_id',
+            'effective_credit_cost', 'is_full', 'booked_count', 'waitlist_count', 'bookings', 'user_booking_status', 'user_waitlist_id',
             'created_at'
         ]
 
@@ -348,6 +351,9 @@ class ClassSessionSerializer(serializers.ModelSerializer):
             validated_data['tenant'] = getattr(request, 'tenant', None) or (request.user.tenant if getattr(request, 'user', None) else None)
 
         return super().create(validated_data)
+
+    def get_effective_credit_cost(self, obj):
+        return obj.get_effective_credit_cost()
 
     def get_staff_name(self, obj):
         if not obj.staff:
@@ -516,6 +522,16 @@ class ClassSessionSerializer(serializers.ModelSerializer):
                     "room": "This room is already reserved for another session at the same time slot.",
                 })
 
+        if 'credit_cost' in data and data['credit_cost'] is not None:
+            if session_status == 'cancelled':
+                raise serializers.ValidationError({
+                    'credit_cost': 'Cannot set or update credit cost for a cancelled class session.',
+                })
+            if session_status != 'scheduled' or not start or start <= timezone.now():
+                raise serializers.ValidationError({
+                    'credit_cost': 'Credit cost can only be set or updated for future scheduled class sessions.',
+                })
+
         return data
 
 
@@ -528,7 +544,7 @@ class PackageTypeSerializer(serializers.ModelSerializer):
     class Meta:
         model = PackageType
         fields = [
-            'id', 'location', 'location_name', 'name', 'description', 'credit_count', 
+            'id', 'location', 'location_name', 'service_type', 'name', 'description', 'credit_count', 
             'price', 'currency', 'validity_days', 'billing_cycle',
             'custom_billing_interval', 'custom_billing_interval_count',
             'billing_period_display', 'is_active',
@@ -542,6 +558,16 @@ class PackageTypeSerializer(serializers.ModelSerializer):
 
     def to_internal_value(self, data):
         data_copy = data.copy() if hasattr(data, 'copy') else dict(data)
+        raw_service_type = data_copy.get('service_type')
+        if isinstance(raw_service_type, str):
+            svc_map = {
+                'class': 'classes', 'classes': 'classes', 'session': 'classes', 'sessions': 'classes',
+                'appointment': 'appointments', 'appointments': 'appointments',
+                'event': 'events', 'events': 'events',
+            }
+            mapped_svc = svc_map.get(raw_service_type.strip().lower())
+            if mapped_svc:
+                data_copy['service_type'] = mapped_svc
         # Accept friendly aliases for custom_billing_interval ('days', 'weeks', 'months', 'years', or 'interval' / 'billing_interval')
         for alias in ('interval', 'billing_interval', 'custom_interval'):
             if alias in data_copy and not data_copy.get('custom_billing_interval'):
@@ -619,6 +645,7 @@ class PackageTypeSerializer(serializers.ModelSerializer):
 
 class PackageSerializer(serializers.ModelSerializer):
     package_type_name = serializers.CharField(source='package_type.name', read_only=True)
+    service_type = serializers.CharField(source='package_type.service_type', read_only=True)
     client_name = serializers.CharField(source='client.profile.nickname', read_only=True)
     client_email = serializers.CharField(source='client.email', read_only=True)
     location = LocationSerializer(source='package_type.location', read_only=True)
@@ -629,12 +656,12 @@ class PackageSerializer(serializers.ModelSerializer):
         model = Package
         fields = [
             'id', 'client', 'client_name', 'client_email', 'package_type', 
-            'package_type_name', 'credits_remaining', 'total_credits_allocated', 'purchased_at', 'expires_at', 'created_at',
+            'package_type_name', 'service_type', 'credits_remaining', 'total_credits_allocated', 'purchased_at', 'expires_at', 'created_at',
             'location', 'status', 'cancel_at_period_end', 'is_canceled',
             'grant_source', 'is_complimentary', 'assigned_by', 'assigned_by_email', 'price'
         ]
         read_only_fields = [
-            'id', 'client_name', 'client_email', 'package_type_name', 'created_at',
+            'id', 'client_name', 'client_email', 'package_type_name', 'service_type', 'created_at',
             'location', 'is_canceled', 'grant_source', 'is_complimentary', 'assigned_by', 'assigned_by_email',
             'total_credits_allocated'
         ]

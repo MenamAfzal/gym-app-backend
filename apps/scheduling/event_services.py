@@ -195,25 +195,37 @@ def enroll_client(*, tenant, event_id, client, is_complimentary=False, notes="")
         )
 
         if not free_grant_to_charge:
+            from .models import PackageType
+            now = timezone.now()
             package_to_charge = Package.all_objects.select_for_update().filter(
                 client=client,
                 status='active',
                 credits_remaining__gte=credits_to_deduct,
-                expires_at__gt=timezone.now(),
-                package_type__location=event.location
+                expires_at__gt=now,
+                package_type__location=event.location,
+                package_type__service_type=PackageType.ServiceType.EVENTS,
             ).order_by('expires_at').first()
 
             if not package_to_charge:
-                has_other = Package.all_objects.filter(
+                has_other_location_event_pkg = Package.all_objects.filter(
                     client=client,
                     status='active',
                     credits_remaining__gte=credits_to_deduct,
-                    expires_at__gt=timezone.now()
+                    expires_at__gt=now,
+                    package_type__service_type=PackageType.ServiceType.EVENTS,
                 ).exists()
-                if has_other:
+                if has_other_location_event_pkg:
                     raise ValidationError("Your purchased package is not valid for this location.")
+                has_other_service_pkg = Package.all_objects.filter(
+                    client=client,
+                    status='active',
+                    credits_remaining__gte=credits_to_deduct,
+                    expires_at__gt=now,
+                ).exists()
+                if has_other_service_pkg:
+                    raise ValidationError("Your purchased package is not valid for events. Please purchase an events package.")
                 raise EventPaymentRequiredError(
-                    f"Insufficient credits or no active package found. Enrolling in this event requires {credits_to_deduct} credit(s)."
+                    f"Insufficient credits or no active events package found. Enrolling in this event requires {credits_to_deduct} credit(s)."
                 )
 
             package_to_charge.credits_remaining -= credits_to_deduct
@@ -321,12 +333,14 @@ def promote_next_waitlist_attendee(event: Event) -> EventEnrollment | None:
         logger.info("Promoted waitlisted client %s to registered for free event %s", waitlisted.client_id, event.id)
         return waitlisted
 
+    from .models import PackageType
     pkg = Package.all_objects.select_for_update().filter(
         client=waitlisted.client,
         status='active',
         credits_remaining__gte=event.credits_required,
         expires_at__gt=timezone.now(),
-        package_type__location=event.location
+        package_type__location=event.location,
+        package_type__service_type=PackageType.ServiceType.EVENTS,
     ).order_by('expires_at').first()
 
     if pkg:

@@ -814,7 +814,7 @@ class ClassSessionViewSet(viewsets.ModelViewSet):
         user = getattr(self.request, 'user', None)
         if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
             return [IsOwnerOrManager()]
-        if self.action in ['create', 'update', 'partial_update', 'destroy', 'cancel']:
+        if self.action in ['create', 'update', 'partial_update', 'destroy', 'cancel', 'set_credits', 'bulk_set_credits']:
             return [IsOwnerOrManager()]
         return [IsAuthenticated()]
 
@@ -1021,6 +1021,122 @@ class ClassSessionViewSet(viewsets.ModelViewSet):
             pass
 
         return Response({"detail": "Session cancelled successfully and active booking credits refunded."}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['patch', 'post'], url_path='set-credits', permission_classes=[IsOwnerOrManager])
+    def set_credits(self, request, pk=None):
+        session = self.get_object()
+        session.refresh_status(save=True)
+        now = timezone.now()
+
+        if session.status == 'cancelled':
+            return Response(
+                {'detail': 'Cannot update credits for a cancelled class session.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if session.status != 'scheduled' or session.start_at <= now:
+            return Response(
+                {'detail': 'Credit overrides can only be applied to future scheduled class sessions.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if 'credit_cost' not in request.data:
+            return Response(
+                {'credit_cost': ['This field is required.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_val = request.data.get('credit_cost')
+        if raw_val is None or raw_val == '':
+            session.credit_cost = None
+        else:
+            try:
+                credit_val = int(raw_val)
+            except (TypeError, ValueError):
+                return Response(
+                    {'credit_cost': ['Must be a positive integer (>= 1).']},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if credit_val < 1:
+                return Response(
+                    {'credit_cost': ['Must be a positive integer (>= 1).']},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            session.credit_cost = credit_val
+
+        session.save(update_fields=['credit_cost', 'updated_at'])
+        return Response(ClassSessionSerializer(session, context={'request': request}).data, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=['post'], url_path='bulk-set-credits', permission_classes=[IsOwnerOrManager])
+    def bulk_set_credits(self, request):
+        date_str = request.data.get('date')
+        target_date = parse_date(str(date_str)) if date_str else None
+        if not target_date:
+            return Response(
+                {'date': ['A valid date in YYYY-MM-DD format is required.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if 'credit_cost' not in request.data:
+            return Response(
+                {'credit_cost': ['This field is required.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_val = request.data.get('credit_cost')
+        if raw_val is None or raw_val == '':
+            credit_val = None
+        else:
+            try:
+                credit_val = int(raw_val)
+            except (TypeError, ValueError):
+                return Response(
+                    {'credit_cost': ['Must be a positive integer (>= 1).']},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if credit_val < 1:
+                return Response(
+                    {'credit_cost': ['Must be a positive integer (>= 1).']},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        now = timezone.now()
+        if target_date < now.date():
+            return Response(
+                {'detail': 'Cannot update credits for classes on a past date.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        qs = self.get_queryset().filter(
+            start_at__date=target_date,
+            start_at__gt=now,
+            status='scheduled',
+        )
+
+        template_id = request.data.get('template')
+        if template_id:
+            qs = qs.filter(template_id=template_id)
+
+        location_id = request.data.get('location')
+        if location_id:
+            qs = qs.filter(template__location_id=location_id)
+
+        session_ids = list(qs.values_list('id', flat=True))
+        if not session_ids:
+            return Response(
+                {'detail': 'No future scheduled (non-cancelled) class sessions found for the specified date.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        ClassSession.all_objects.filter(id__in=session_ids).update(credit_cost=credit_val, updated_at=now)
+        return Response(
+            {
+                'date': str(target_date),
+                'credit_cost': credit_val,
+                'updated_count': len(session_ids),
+                'session_ids': [str(sid) for sid in session_ids],
+            },
+            status=status.HTTP_200_OK,
+        )
 
     @action(detail=True, methods=['get'], url_path='spot-map')
     def spot_map(self, request, pk=None):
@@ -1475,7 +1591,7 @@ class BookingViewSet(viewsets.ModelViewSet):
             or get_current_tenant()
         )
         tenant_settings = TenantBookingSettings.get_or_create_for_tenant(booking_tenant)
-        required_credits = tenant_settings.session_booking_credits if tenant_settings else 1
+        required_credits = session.get_effective_credit_cost(tenant_settings)
 
         free_grant = deduct_free_credit_grant(
             client=target_client,
@@ -1485,28 +1601,42 @@ class BookingViewSet(viewsets.ModelViewSet):
         )
         package = None
         if not free_grant:
+            now = timezone.now()
             package = Package.all_objects.select_for_update().filter(
                 client=target_client,
                 status='active',
                 credits_remaining__gte=required_credits,
-                expires_at__gt=timezone.now(),
-                package_type__location=session.template.location
-            ).first()
+                expires_at__gt=now,
+                package_type__location=session.template.location,
+                package_type__service_type=PackageType.ServiceType.CLASSES,
+            ).order_by('expires_at').first()
 
             if not package:
-                has_other_packages = Package.all_objects.filter(
+                has_other_location_class_pkg = Package.all_objects.filter(
                     client=target_client,
                     status='active',
                     credits_remaining__gte=required_credits,
-                    expires_at__gt=timezone.now()
+                    expires_at__gt=now,
+                    package_type__service_type=PackageType.ServiceType.CLASSES,
                 ).exists()
-                if has_other_packages:
+                if has_other_location_class_pkg:
                     return Response(
                         {"detail": "Your purchased package is not valid for this location."},
                         status=status.HTTP_400_BAD_REQUEST
                     )
+                has_other_service_pkg = Package.all_objects.filter(
+                    client=target_client,
+                    status='active',
+                    credits_remaining__gte=required_credits,
+                    expires_at__gt=now,
+                ).exists()
+                if has_other_service_pkg:
+                    return Response(
+                        {"detail": "Your purchased package is not valid for classes. Please purchase a classes package."},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
                 return Response(
-                    {"detail": f"Insufficient credits or no active package found. Booking a session requires {required_credits} credit(s)."},
+                    {"detail": f"Insufficient credits or no active classes package found. Booking a session requires {required_credits} credit(s)."},
                     status=status.HTTP_402_PAYMENT_REQUIRED
                 )
 
@@ -1963,7 +2093,7 @@ class WaitlistViewSet(viewsets.ModelViewSet):
 
         booking_tenant = session.tenant or waitlist.tenant or getattr(request, 'tenant', None) or get_current_tenant()
         tenant_settings = TenantBookingSettings.get_or_create_for_tenant(booking_tenant)
-        required_credits = 0 if bypass_credits else (tenant_settings.session_booking_credits if tenant_settings else 1)
+        required_credits = 0 if bypass_credits else session.get_effective_credit_cost(tenant_settings)
 
         package = None
         free_grant = None
@@ -1981,10 +2111,11 @@ class WaitlistViewSet(viewsets.ModelViewSet):
                     credits_remaining__gte=required_credits,
                     expires_at__gt=timezone.now(),
                     package_type__location=session.template.location,
+                    package_type__service_type=PackageType.ServiceType.CLASSES,
                 ).order_by('expires_at').first()
                 if not package:
                     return Response(
-                        {"detail": f"Insufficient credits or no active package found. Requires {required_credits} credit(s)."},
+                        {"detail": f"Insufficient credits or no active classes package found. Requires {required_credits} credit(s)."},
                         status=status.HTTP_402_PAYMENT_REQUIRED,
                     )
                 package.credits_remaining -= required_credits
@@ -2429,28 +2560,42 @@ class AppointmentViewSet(viewsets.ModelViewSet):
         )
         package = None
         if not free_grant:
+            now = timezone.now()
             package = Package.all_objects.select_for_update().filter(
                 client=target_client,
                 status='active',
                 credits_remaining__gte=required_credits,
-                expires_at__gt=timezone.now(),
-                package_type__location=location
-            ).first()
+                expires_at__gt=now,
+                package_type__location=location,
+                package_type__service_type=PackageType.ServiceType.APPOINTMENTS,
+            ).order_by('expires_at').first()
 
             if not package:
-                has_other_packages = Package.all_objects.filter(
+                has_other_location_appt_pkg = Package.all_objects.filter(
                     client=target_client,
                     status='active',
                     credits_remaining__gte=required_credits,
-                    expires_at__gt=timezone.now()
+                    expires_at__gt=now,
+                    package_type__service_type=PackageType.ServiceType.APPOINTMENTS,
                 ).exists()
-                if has_other_packages:
+                if has_other_location_appt_pkg:
                     return Response(
                         {"detail": "Your purchased package is not valid for this location."},
                         status=status.HTTP_400_BAD_REQUEST
                     )
+                has_other_service_pkg = Package.all_objects.filter(
+                    client=target_client,
+                    status='active',
+                    credits_remaining__gte=required_credits,
+                    expires_at__gt=now,
+                ).exists()
+                if has_other_service_pkg:
+                    return Response(
+                        {"detail": "Your purchased package is not valid for appointments. Please purchase an appointments package."},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
                 return Response(
-                    {"detail": f"Insufficient credits or no active package found. Booking an appointment requires {required_credits} credit(s)."},
+                    {"detail": f"Insufficient credits or no active appointments package found. Booking an appointment requires {required_credits} credit(s)."},
                     status=status.HTTP_402_PAYMENT_REQUIRED
                 )
 
@@ -2712,6 +2857,9 @@ class PackageTypeViewSet(viewsets.ModelViewSet):
         location_id = self.request.query_params.get('location')
         if location_id:
             qs = qs.filter(location_id=location_id)
+        service_type = self.request.query_params.get('service_type')
+        if service_type:
+            qs = qs.filter(service_type=service_type)
         return qs
 
     @transaction.atomic
@@ -2812,6 +2960,9 @@ class PackageViewSet(viewsets.ModelViewSet):
         client_id = self.request.query_params.get('client')
         if client_id:
             qs = qs.filter(client_id=client_id)
+        service_type = self.request.query_params.get('service_type')
+        if service_type:
+            qs = qs.filter(package_type__service_type=service_type)
         return qs
 
     @action(detail=False, methods=['get'], url_path='my-active-packages')
@@ -2821,6 +2972,9 @@ class PackageViewSet(viewsets.ModelViewSet):
             credits_remaining__gt=0,
             expires_at__gt=timezone.now()
         ).select_related('package_type', 'package_type__location', 'client', 'client__profile', 'assigned_by')
+        service_type = request.query_params.get('service_type')
+        if service_type:
+            packages = packages.filter(package_type__service_type=service_type)
         return Response(PackageSerializer(packages, many=True).data)
 
 

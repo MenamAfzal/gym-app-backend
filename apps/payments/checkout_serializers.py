@@ -81,6 +81,7 @@ class PublicPackageSerializer(serializers.ModelSerializer):
         fields = [
             'id',
             'name',
+            'service_type',
             'description',
             'price',
             'currency',

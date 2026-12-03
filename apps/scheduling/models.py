@@ -242,6 +242,11 @@ class ClassSession(UUIDMixin, TimestampMixin, TenantMixin):
     start_at = models.DateTimeField(db_index=True)
     end_at = models.DateTimeField()
     capacity = models.PositiveIntegerField()
+    credit_cost = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='scheduled')
 
     class Meta:
@@ -309,6 +314,13 @@ class ClassSession(UUIDMixin, TimestampMixin, TenantMixin):
         # Legacy compat
         return self.end_at
 
+    def get_effective_credit_cost(self, tenant_settings=None):
+        if self.credit_cost is not None:
+            return self.credit_cost
+        if tenant_settings is None:
+            tenant_settings = TenantBookingSettings.get_or_create_for_tenant(self.tenant)
+        return tenant_settings.session_booking_credits if tenant_settings else 1
+
 
 class PackageType(UUIDMixin, TimestampMixin, TenantMixin):
     """
@@ -318,6 +330,11 @@ class PackageType(UUIDMixin, TimestampMixin, TenantMixin):
     custom_billing_interval in ['day', 'week', 'month', 'year'] and
     custom_billing_interval_count >= 1).
     """
+    class ServiceType(models.TextChoices):
+        CLASSES = 'classes', 'Classes'
+        APPOINTMENTS = 'appointments', 'Appointments'
+        EVENTS = 'events', 'Events'
+
     BILLING_CYCLE_CHOICES = [
         ('weekly', 'Weekly'),
         ('monthly', 'Monthly'),
@@ -333,6 +350,12 @@ class PackageType(UUIDMixin, TimestampMixin, TenantMixin):
     ]
 
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name='package_types')
+    service_type = models.CharField(
+        max_length=20,
+        choices=ServiceType.choices,
+        default=ServiceType.CLASSES,
+        db_index=True,
+    )
     name = models.CharField(max_length=100)
     description = models.TextField(
         blank=True,
