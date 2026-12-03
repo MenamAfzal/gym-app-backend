@@ -332,22 +332,49 @@ class FeatureBillingService:
         billing_sub.save()
         billing_sub.active_features.set(features)
 
-        # Record the payment in the platform ledger
         amount_total = _get(session_obj, "amount_total")
         if amount_total:
             import decimal
-            from apps.payments.models import PlatformLedger
+            from apps.payments.models import BillingPayment, PlatformLedger
             amount_decimal = decimal.Decimal(amount_total) / decimal.Decimal(100)
+            currency_code = (_get(session_obj, "currency") or "usd").lower()
+            invoice_id = _get(session_obj, "invoice")
+            payment_intent_id = _get(session_obj, "payment_intent")
+            paid_at = timezone.now()
+            features_snapshot = [
+                {"id": str(f.id), "name": f.name, "code": f.code, "price": str(f.price)}
+                for f in features
+            ]
             if not PlatformLedger.all_objects.filter(transaction_id=session_id).exists():
-                PlatformLedger.objects.create(
+                PlatformLedger.all_objects.create(
                     tenant=tenant,
                     transaction_id=session_id,
                     amount_gross=amount_decimal,
                     platform_fee=amount_decimal,
                     amount_net=decimal.Decimal("0.00"),
+                    currency=currency_code,
                     type=PlatformLedger.TransactionType.SUBSCRIPTION,
                     status=PlatformLedger.StatusChoices.PAID,
                     description=f"Tenant Subscription: {billing_plan.name}"
+                )
+            if not BillingPayment.all_objects.filter(stripe_checkout_session_id=session_id).exists():
+                BillingPayment.all_objects.create(
+                    tenant=tenant,
+                    subscription=billing_sub,
+                    billing_plan=billing_plan,
+                    plan_name=billing_plan.name,
+                    features_snapshot=features_snapshot,
+                    amount=amount_decimal,
+                    currency=currency_code,
+                    status=BillingPayment.StatusChoices.PAID,
+                    billing_period_start=paid_at,
+                    billing_period_end=billing_sub.current_period_end,
+                    billing_month=paid_at.strftime("%Y-%m"),
+                    paid_at=paid_at,
+                    stripe_checkout_session_id=session_id,
+                    stripe_invoice_id=invoice_id or None,
+                    stripe_payment_intent_id=payment_intent_id or None,
+                    description=f"Feature Plan Purchase: {billing_plan.name}",
                 )
 
         # IMPORTANT: Cancel overlapping subscriptions or old core plan subscription to pevent double billing
@@ -622,4 +649,90 @@ class FeatureBillingService:
                 stripe.Product.modify(feature.stripe_product_id, active=False)
             except Exception as e:
                 logger.warning(f"Could not deactivate Stripe product {feature.stripe_product_id}: {e}")
+
+    @classmethod
+    def record_subscription_invoice_payment(cls, invoice_obj):
+        import decimal
+        from datetime import datetime, timezone as dt_timezone
+        from apps.payments.models import BillingPayment
+
+        def _get(obj, key, default=None):
+            if isinstance(obj, dict):
+                return obj.get(key, default)
+            if hasattr(obj, key):
+                return getattr(obj, key)
+            try:
+                return obj[key]
+            except Exception:
+                return default
+
+        invoice_id = _get(invoice_obj, "id")
+        stripe_sub_id = _get(invoice_obj, "subscription")
+        amount_paid = _get(invoice_obj, "amount_paid") or 0
+        if not stripe_sub_id or not invoice_id or amount_paid <= 0:
+            return None
+
+        billing_sub = TenantBillingSubscription.all_objects.select_related(
+            "tenant", "billing_plan"
+        ).filter(stripe_subscription_id=stripe_sub_id).first()
+        if not billing_sub:
+            return None
+
+        existing_by_invoice = BillingPayment.all_objects.filter(stripe_invoice_id=invoice_id).first()
+        if existing_by_invoice:
+            return existing_by_invoice
+
+        payment_intent_id = _get(invoice_obj, "payment_intent")
+        charge_id = _get(invoice_obj, "charge")
+        billing_reason = _get(invoice_obj, "billing_reason") or ""
+
+        if billing_reason == "subscription_create":
+            existing_initial = BillingPayment.all_objects.filter(
+                subscription=billing_sub,
+                stripe_invoice_id__isnull=True,
+            ).order_by("-paid_at").first()
+            if existing_initial:
+                existing_initial.stripe_invoice_id = invoice_id
+                if payment_intent_id and not existing_initial.stripe_payment_intent_id:
+                    existing_initial.stripe_payment_intent_id = payment_intent_id
+                if charge_id and not existing_initial.stripe_charge_id:
+                    existing_initial.stripe_charge_id = charge_id
+                existing_initial.save(update_fields=[
+                    "stripe_invoice_id", "stripe_payment_intent_id", "stripe_charge_id", "updated_at"
+                ])
+                return existing_initial
+
+        paid_ts = _get(invoice_obj, "created")
+        paid_at = datetime.fromtimestamp(paid_ts, tz=dt_timezone.utc) if paid_ts else timezone.now()
+        period_start_ts = _get(invoice_obj, "period_start")
+        period_end_ts = _get(invoice_obj, "period_end")
+        period_start = datetime.fromtimestamp(period_start_ts, tz=dt_timezone.utc) if period_start_ts else paid_at
+        period_end = datetime.fromtimestamp(period_end_ts, tz=dt_timezone.utc) if period_end_ts else billing_sub.current_period_end
+        currency_code = (_get(invoice_obj, "currency") or "usd").lower()
+        amount_decimal = (decimal.Decimal(amount_paid) / decimal.Decimal(100)).quantize(decimal.Decimal("0.01"))
+        features_snapshot = [
+            {"id": str(f.id), "name": f.name, "code": f.code, "price": str(f.price)}
+            for f in billing_sub.active_features.all()
+        ]
+        plan_name = billing_sub.billing_plan.name if billing_sub.billing_plan_id else "Feature Plan"
+
+        return BillingPayment.all_objects.create(
+            tenant=billing_sub.tenant,
+            subscription=billing_sub,
+            billing_plan=billing_sub.billing_plan,
+            plan_name=plan_name,
+            features_snapshot=features_snapshot,
+            amount=amount_decimal,
+            currency=currency_code,
+            status=BillingPayment.StatusChoices.PAID,
+            billing_period_start=period_start,
+            billing_period_end=period_end,
+            billing_month=paid_at.strftime("%Y-%m"),
+            paid_at=paid_at,
+            stripe_invoice_id=invoice_id,
+            stripe_payment_intent_id=payment_intent_id or None,
+            stripe_charge_id=charge_id or None,
+            description=f"Monthly Renewal: {plan_name}",
+        )
+
 

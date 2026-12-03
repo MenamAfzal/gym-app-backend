@@ -368,6 +368,10 @@ def _handle_invoice_payment_succeeded(invoice_obj):
         StripePackageService.handle_invoice_payment_succeeded(invoice_obj)
     except Exception as exc:
         logger.exception("Error handling package invoice payment in stripe_webhook: %s", exc)
+    try:
+        FeatureBillingService.record_subscription_invoice_payment(invoice_obj)
+    except Exception as exc:
+        logger.exception("Error recording tenant billing invoice payment in stripe_webhook: %s", exc)
 
 
 class BillingFeatureListView(APIView):

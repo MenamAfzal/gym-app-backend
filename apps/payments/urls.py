@@ -40,11 +40,20 @@ from apps.payments.payout_views import (
     TenantPayoutBalanceView,
     TenantPayoutRequestView,
 )
+from apps.payments.billing_refund_views import (
+    AdminBillingDirectRefundView,
+    AdminBillingPaymentListView,
+    AdminBillingRefundReviewViewSet,
+    TenantBillingPaymentsView,
+    TenantBillingRefundRequestCreateView,
+    TenantBillingRefundRequestListView,
+)
 
 router = DefaultRouter()
 router.register(r'tenant-ledgers', TenantLedgerViewSet, basename='tenant-ledger')
 router.register(r'platform-ledgers', PlatformLedgerViewSet, basename='platform-ledger')
 router.register(r'admin/payouts', AdminPayoutReviewViewSet, basename='admin-payout-reviews')
+router.register(r'admin/billing/refund-requests', AdminBillingRefundReviewViewSet, basename='admin-billing-refund-requests')
 
 urlpatterns = [
     path('', include(router.urls)),
@@ -105,6 +114,31 @@ urlpatterns = [
         'billing/subscription/cancel/',
         TenantBillingSubscriptionCancelView.as_view(),
         name='billing-subscription-cancel',
+    ),
+    path(
+        'billing/payments/',
+        TenantBillingPaymentsView.as_view(),
+        name='billing-payments',
+    ),
+    path(
+        'billing/payments/<uuid:payment_id>/refund-request/',
+        TenantBillingRefundRequestCreateView.as_view(),
+        name='billing-payment-refund-request',
+    ),
+    path(
+        'billing/refund-requests/',
+        TenantBillingRefundRequestListView.as_view(),
+        name='billing-refund-requests',
+    ),
+    path(
+        'admin/billing/payments/',
+        AdminBillingPaymentListView.as_view(),
+        name='admin-billing-payments',
+    ),
+    path(
+        'admin/billing/payments/<uuid:payment_id>/refund/',
+        AdminBillingDirectRefundView.as_view(),
+        name='admin-billing-direct-refund',
     ),
     path(
         'packages/checkout/',

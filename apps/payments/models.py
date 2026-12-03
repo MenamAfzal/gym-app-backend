@@ -92,6 +92,11 @@ class PlatformSettings(BaseModel):
         validators=[MinValueValidator(0), MaxValueValidator(100)],
         help_text="Default platform cut percentage (e.g., 10.00 for 10%)",
     )
+    billing_refund_window_days = models.PositiveIntegerField(
+        default=14,
+        validators=[MinValueValidator(1)],
+        help_text="Maximum number of days after a feature plan payment during which a gym admin may request a refund",
+    )
 
     class Meta:
         verbose_name_plural = "Platform Settings"
@@ -712,5 +717,125 @@ class HealthCommitmentSignature(TenantAwareModel):
 
     def __str__(self):
         return f"HealthCommitmentSignature ({self.signer_email} v{self.statement_version})"
+
+
+class BillingPayment(TenantAwareModel):
+    class StatusChoices(models.TextChoices):
+        PAID = "paid", "Paid"
+        PARTIALLY_REFUNDED = "partially_refunded", "Partially Refunded"
+        REFUNDED = "refunded", "Refunded"
+        FAILED = "failed", "Failed"
+
+    subscription = models.ForeignKey(
+        TenantBillingSubscription,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="billing_payments",
+    )
+    billing_plan = models.ForeignKey(
+        BillingPlan,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="billing_payments",
+    )
+    plan_name = models.CharField(max_length=120, default="")
+    features_snapshot = models.JSONField(default=list, blank=True)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    refunded_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    currency = models.CharField(max_length=3, default="usd")
+    status = models.CharField(
+        max_length=25,
+        choices=StatusChoices.choices,
+        default=StatusChoices.PAID,
+        db_index=True,
+    )
+    billing_period_start = models.DateTimeField(null=True, blank=True)
+    billing_period_end = models.DateTimeField(null=True, blank=True)
+    billing_month = models.CharField(max_length=7, db_index=True)
+    paid_at = models.DateTimeField(default=timezone.now, db_index=True)
+    stripe_checkout_session_id = models.CharField(max_length=255, blank=True, null=True, db_index=True)
+    stripe_invoice_id = models.CharField(max_length=255, blank=True, null=True, unique=True)
+    stripe_payment_intent_id = models.CharField(max_length=255, blank=True, null=True, db_index=True)
+    stripe_charge_id = models.CharField(max_length=255, blank=True, null=True, db_index=True)
+    description = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["-paid_at", "-created_at"]
+        indexes = [
+            models.Index(fields=["tenant", "billing_month", "-paid_at"], name="pay_bp_tenant_month_idx"),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self.billing_month and self.paid_at:
+            self.billing_month = self.paid_at.strftime("%Y-%m")
+        if not self.plan_name and self.billing_plan_id:
+            self.plan_name = self.billing_plan.name
+        super().save(*args, **kwargs)
+
+    @property
+    def refundable_amount(self):
+        from decimal import Decimal
+        remaining = Decimal(str(self.amount)) - Decimal(str(self.refunded_amount))
+        return max(Decimal("0.00"), remaining).quantize(Decimal("0.01"))
+
+    def __str__(self):
+        return f"BillingPayment {self.plan_name} {self.amount} {self.currency} ({self.status})"
+
+
+class BillingRefundRequest(TenantAwareModel):
+    class StatusChoices(models.TextChoices):
+        PENDING = "pending", "Pending Review"
+        PROCESSING = "processing", "Processing"
+        REFUNDED = "refunded", "Refunded"
+        REJECTED = "rejected", "Rejected"
+        FAILED = "failed", "Failed"
+
+    billing_payment = models.ForeignKey(
+        BillingPayment,
+        on_delete=models.CASCADE,
+        related_name="refund_requests",
+    )
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="billing_refund_requests",
+    )
+    requested_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    approved_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    currency = models.CharField(max_length=3, default="usd")
+    reason = models.TextField()
+    status = models.CharField(
+        max_length=20,
+        choices=StatusChoices.choices,
+        default=StatusChoices.PENDING,
+        db_index=True,
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviewed_billing_refunds",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    processed_at = models.DateTimeField(null=True, blank=True)
+    admin_notes = models.TextField(blank=True, default="")
+    rejection_reason = models.TextField(blank=True, default="")
+    failure_reason = models.TextField(blank=True, default="")
+    stripe_refund_id = models.CharField(max_length=255, blank=True, null=True, unique=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["tenant", "status", "-created_at"], name="pay_brr_tenant_status_idx"),
+        ]
+
+    def __str__(self):
+        return f"BillingRefundRequest {self.billing_payment_id} ({self.status})"
+
 
 

@@ -675,6 +675,38 @@ class NotificationService:
                 DeliveryPolicy.PUSH_AND_EMAIL,
                 True,
             ),
+            'billing_refund_requested': (
+                'New Billing Refund Request',
+                'A gym admin has submitted a refund request for a feature plan payment.',
+                NotificationPriority.HIGH,
+                NotificationType.PAYMENT,
+                DeliveryPolicy.PUSH_AND_EMAIL,
+                True,
+            ),
+            'billing_refund_approved': (
+                'Billing Refund Processed',
+                'Your feature plan refund request has been approved and refunded via Stripe.',
+                NotificationPriority.HIGH,
+                NotificationType.PAYMENT,
+                DeliveryPolicy.PUSH_AND_EMAIL,
+                True,
+            ),
+            'billing_refund_rejected': (
+                'Billing Refund Request Rejected',
+                'Your feature plan refund request was rejected by the Super Admin.',
+                NotificationPriority.HIGH,
+                NotificationType.PAYMENT,
+                DeliveryPolicy.PUSH_AND_EMAIL,
+                True,
+            ),
+            'billing_refund_failed': (
+                'Billing Refund Processing Failed',
+                'Stripe could not complete the approved refund for your feature plan payment.',
+                NotificationPriority.HIGH,
+                NotificationType.PAYMENT,
+                DeliveryPolicy.PUSH_AND_EMAIL,
+                True,
+            ),
         }
 
         return DEFAULTS.get(
