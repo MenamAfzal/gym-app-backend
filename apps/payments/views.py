@@ -58,11 +58,23 @@ def _resolve_tenant_for_request(request):
     return tenant
 
 
+def _apply_date_filters(queryset, start_date=None, end_date=None):
+    if start_date:
+        clean_start = str(start_date).strip()
+        if len(clean_start) == 10:
+            queryset = queryset.filter(created_at__date__gte=clean_start)
+        else:
+            queryset = queryset.filter(created_at__gte=clean_start)
+    if end_date:
+        clean_end = str(end_date).strip()
+        if len(clean_end) == 10:
+            queryset = queryset.filter(created_at__date__lte=clean_end)
+        else:
+            queryset = queryset.filter(created_at__lte=clean_end)
+    return queryset
+
+
 class TenantLedgerViewSet(viewsets.ReadOnlyModelViewSet):
-    """
-    Allows Gym Owners to see their own payout and fee ledgers.
-    Because of TenantAwareManager, this automatically filters to the current tenant.
-    """
     serializer_class = PlatformLedgerSerializer
     permission_classes = [IsAuthenticated]
 
@@ -71,26 +83,27 @@ class TenantLedgerViewSet(viewsets.ReadOnlyModelViewSet):
         if user.role == UserRole.GYM_MANAGER:
             from apps.users.permission_service import PermissionService
             if not PermissionService.has_permission(user, 'payments', 'transactions', 'view'):
-                return PlatformLedger.objects.none()
+                return PlatformLedger.all_objects.none()
         elif user.role not in [UserRole.GYM_OWNER, UserRole.PLATFORM_ADMIN] and not (user.is_staff or user.is_superuser):
-            return PlatformLedger.objects.none()
-            
-        queryset = PlatformLedger.objects.all()
-        
-        start_date = self.request.query_params.get('start_date')
-        end_date = self.request.query_params.get('end_date')
+            return PlatformLedger.all_objects.none()
+
+        tenant = _resolve_tenant_for_request(self.request)
+        if not tenant:
+            return PlatformLedger.all_objects.none()
+
+        queryset = PlatformLedger.all_objects.filter(tenant=tenant)
+        queryset = _apply_date_filters(
+            queryset,
+            self.request.query_params.get('start_date'),
+            self.request.query_params.get('end_date'),
+        )
         tx_type = self.request.query_params.get('type')
         status_param = self.request.query_params.get('status')
-        
-        if start_date:
-            queryset = queryset.filter(created_at__gte=start_date)
-        if end_date:
-            queryset = queryset.filter(created_at__lte=end_date)
         if tx_type:
             queryset = queryset.filter(type=tx_type)
         if status_param:
             queryset = queryset.filter(status=status_param)
-            
+
         return queryset.order_by('-created_at')
 
 class PlatformLedgerViewSet(viewsets.ReadOnlyModelViewSet):
@@ -1178,49 +1191,41 @@ class TenantFinanceSummaryAPIView(APIView):
         start_date = request.query_params.get('start_date')
         end_date = request.query_params.get('end_date')
 
-        # Base filters
-        charges_filter = Q(type=PlatformLedger.TransactionType.CHARGE)
-        payouts_filter = Q()
-        subs_filter = Q(type=PlatformLedger.TransactionType.SUBSCRIPTION)
-        payments_filter = Q(type='package_purchase')
-
-        if start_date:
-            charges_filter &= Q(created_at__gte=start_date)
-            payouts_filter &= Q(created_at__gte=start_date)
-            subs_filter &= Q(created_at__gte=start_date)
-            payments_filter &= Q(created_at__gte=start_date)
-        if end_date:
-            charges_filter &= Q(created_at__lte=end_date)
-            payouts_filter &= Q(created_at__lte=end_date)
-            subs_filter &= Q(created_at__lte=end_date)
-            payments_filter &= Q(created_at__lte=end_date)
-
-        # 1. Platform Ledger Charges
-        charges = PlatformLedger.objects.filter(charges_filter)
+        charges = _apply_date_filters(
+            PlatformLedger.all_objects.filter(tenant=tenant, type=PlatformLedger.TransactionType.CHARGE),
+            start_date,
+            end_date,
+        )
         total_sales_gross = charges.aggregate(val=Sum('amount_gross'))['val'] or decimal.Decimal('0.00')
         total_platform_fees = charges.aggregate(val=Sum('platform_fee'))['val'] or decimal.Decimal('0.00')
         total_net_earned = charges.aggregate(val=Sum('amount_net'))['val'] or decimal.Decimal('0.00')
 
-        # 2. Payouts (TenantPayout)
-        payouts = TenantPayout.objects.filter(payouts_filter).order_by('-created_at')
+        payouts = _apply_date_filters(
+            TenantPayout.all_objects.filter(tenant=tenant),
+            start_date,
+            end_date,
+        ).order_by('-created_at')
         total_paid_payouts = payouts.filter(status=TenantPayout.StatusChoices.PAID).aggregate(val=Sum('amount'))['val'] or decimal.Decimal('0.00')
         total_pending_payouts = charges.filter(status=PlatformLedger.StatusChoices.PENDING).aggregate(val=Sum('amount_net'))['val'] or decimal.Decimal('0.00')
 
-        # 3. Platform expenses (type='sub')
-        subs = PlatformLedger.objects.filter(subs_filter)
+        subs = _apply_date_filters(
+            PlatformLedger.all_objects.filter(tenant=tenant, type=PlatformLedger.TransactionType.SUBSCRIPTION),
+            start_date,
+            end_date,
+        )
         total_expenses = subs.aggregate(val=Sum('amount_gross'))['val'] or decimal.Decimal('0.00')
 
-        # 4. Package-wise breakdown (includes both initial purchases and renewal payments)
         from django.db.models import Count
-        package_types = PackageType.objects.annotate(
+        package_types = PackageType.all_objects.filter(tenant=tenant).annotate(
             sales_count=Count('purchased_packages'),
             active_subscribers=Count('purchased_packages', filter=Q(purchased_packages__status='active'))
         )
         package_wise_revenue = []
         total_package_sales_count = 0
-        
+
         for pt in package_types:
-            completed_payments = Payment.objects.filter(
+            completed_payments = Payment.all_objects.filter(
+                tenant=tenant,
                 status='completed',
                 type='package_purchase',
             ).filter(Q(package_type=pt) | Q(package__package_type=pt))
@@ -1234,7 +1239,7 @@ class TenantFinanceSummaryAPIView(APIView):
                 revenue = decimal.Decimal(str(payments_sum)).quantize(decimal.Decimal('0.01'))
             else:
                 revenue = (decimal.Decimal(str(pt.price)) * pt.sales_count).quantize(decimal.Decimal('0.01'))
-            
+
             package_wise_revenue.append({
                 "package_id": str(pt.id),
                 "package_name": pt.name,
@@ -1245,11 +1250,9 @@ class TenantFinanceSummaryAPIView(APIView):
                 "active_subscribers_count": active_subscribers
             })
 
-        # 5. Unique customers count
-        unique_customers_count = Package.objects.values('client').distinct().count()
+        unique_customers_count = Package.all_objects.filter(tenant=tenant).values('client').distinct().count()
 
-        # 6. User Subscriber List
-        packages_list = Package.objects.select_related('client', 'client__profile', 'package_type').order_by('-purchased_at')
+        packages_list = Package.all_objects.filter(tenant=tenant).select_related('client', 'client__profile', 'package_type').order_by('-purchased_at')
         subscribers_data = []
         for p in packages_list:
             subscribers_data.append({
@@ -1264,25 +1267,72 @@ class TenantFinanceSummaryAPIView(APIView):
                 "credits_remaining": p.credits_remaining
             })
 
-        # 7. Detailed Payment History / Transactions
-        payments_qs = Payment.objects.filter(payments_filter).select_related('client', 'client__profile').order_by('-created_at')
+        tenant_currency = (tenant.currency or 'usd').lower()
+
+        payments_qs = _apply_date_filters(
+            Payment.all_objects.filter(tenant=tenant).select_related(
+                'client', 'client__profile', 'package_type', 'package__package_type'
+            ),
+            start_date,
+            end_date,
+        )
+        payment_type_filter = request.query_params.get('type')
+        if payment_type_filter:
+            payments_qs = payments_qs.filter(type=payment_type_filter)
+        payment_status_filter = request.query_params.get('status')
+        if payment_status_filter:
+            payments_qs = payments_qs.filter(status=payment_status_filter)
+
         payments_data = []
-        for pm in payments_qs:
+        seen_refs = set()
+        for pm in payments_qs.order_by('-created_at'):
+            pkg_type = pm.package_type or (pm.package.package_type if pm.package_id and pm.package else None)
+            if pm.provider_ref:
+                seen_refs.add(pm.provider_ref)
+            seen_refs.add(str(pm.id))
             payments_data.append({
+                "id": str(pm.id),
                 "payment_id": str(pm.id),
                 "client_name": pm.client.full_name,
                 "client_email": pm.client.email,
                 "amount": str(pm.amount),
+                "currency": tenant_currency,
+                "type": pm.type,
+                "package_name": pkg_type.name if pkg_type else None,
                 "status": pm.status,
                 "created_at": pm.created_at.isoformat() if pm.created_at else None,
                 "provider_ref": pm.provider_ref
             })
 
-        # 8. Payout History list serialization
+        if not payment_type_filter:
+            ledger_fallback = _apply_date_filters(
+                PlatformLedger.all_objects.filter(
+                    tenant=tenant,
+                    type__in=[PlatformLedger.TransactionType.CHARGE, PlatformLedger.TransactionType.REFUND],
+                ),
+                start_date,
+                end_date,
+            ).order_by('-created_at')
+            for entry in ledger_fallback:
+                if entry.transaction_id in seen_refs:
+                    continue
+                payments_data.append({
+                    "id": str(entry.id),
+                    "payment_id": str(entry.id),
+                    "client_name": entry.description or "Client Payment",
+                    "client_email": "",
+                    "amount": str(entry.amount_gross),
+                    "currency": (entry.currency or tenant_currency).lower(),
+                    "type": entry.type,
+                    "package_name": entry.description or None,
+                    "status": "refunded" if entry.type == PlatformLedger.TransactionType.REFUND else "completed",
+                    "created_at": entry.created_at.isoformat() if entry.created_at else None,
+                    "provider_ref": entry.transaction_id,
+                })
+
         payouts_data = TenantPayoutSerializer(payouts, many=True).data
 
         from apps.payments.checkout_service import CheckoutIntegrationService
-        tenant_currency = (tenant.currency or 'usd').lower()
         currency_symbol = CheckoutIntegrationService.CURRENCY_SYMBOLS.get(tenant_currency, '$')
 
         return Response({
@@ -1323,17 +1373,19 @@ class TenantPayoutListView(generics.ListAPIView):
         if user.role == UserRole.GYM_MANAGER:
             from apps.users.permission_service import PermissionService
             if not PermissionService.has_permission(user, 'payments', 'transactions', 'view'):
-                return TenantPayout.objects.none()
+                return TenantPayout.all_objects.none()
         elif user.role != UserRole.GYM_OWNER and not (user.is_staff or user.is_superuser or user.role == UserRole.PLATFORM_ADMIN):
-            return TenantPayout.objects.none()
-        
-        queryset = TenantPayout.objects.all()
-        start_date = self.request.query_params.get('start_date')
-        end_date = self.request.query_params.get('end_date')
-        if start_date:
-            queryset = queryset.filter(created_at__gte=start_date)
-        if end_date:
-            queryset = queryset.filter(created_at__lte=end_date)
+            return TenantPayout.all_objects.none()
+
+        tenant = _resolve_tenant_for_request(self.request)
+        if not tenant:
+            return TenantPayout.all_objects.none()
+
+        queryset = _apply_date_filters(
+            TenantPayout.all_objects.filter(tenant=tenant),
+            self.request.query_params.get('start_date'),
+            self.request.query_params.get('end_date'),
+        )
         return queryset.order_by('-created_at')
 
 
