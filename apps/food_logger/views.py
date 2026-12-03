@@ -1176,13 +1176,35 @@ class UserMedicationViewSet(viewsets.ModelViewSet):
         if getattr(self, 'swagger_fake_view', False):
             return UserMedication.objects.none()
 
-        queryset = UserMedication.objects.all()
-        if is_staff_user(self.request.user):
-            client_id = self.request.query_params.get('client_id')
-            if client_id:
-                return queryset.filter(user_id=client_id)
+        import uuid as uuid_lib
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        user = self.request.user
+        queryset = UserMedication.objects.select_related('user')
+
+        if is_staff_user(user) or user.is_staff or user.is_superuser:
+            if not user.is_superuser and getattr(user, 'role', None) != UserRole.PLATFORM_ADMIN:
+                tenant = getattr(self.request, 'tenant', None) or getattr(user, 'tenant', None)
+                if tenant:
+                    queryset = queryset.filter(user__tenant=tenant)
+
+            params = self.request.query_params
+            target_user_id = (
+                params.get('user')
+                or params.get('user_id')
+                or params.get('client_id')
+                or params.get('client')
+            )
+            if target_user_id:
+                clean_id = str(target_user_id).strip()
+                try:
+                    parsed_uuid = uuid_lib.UUID(clean_id)
+                except (ValueError, AttributeError):
+                    raise DRFValidationError({'user': 'Invalid user ID format.'})
+                return queryset.filter(user_id=parsed_uuid)
             return queryset
-        return queryset.filter(user=self.request.user)
+
+        return queryset.filter(user=user)
 
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)
