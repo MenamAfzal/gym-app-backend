@@ -8,6 +8,7 @@ from core_models.mixins.uuid_mixin import UUIDMixin
 from core_models.mixins.timestamps import TimestampMixin
 from core_models.mixins.tenant_mixin import TenantMixin
 from django.utils import timezone
+from django.utils.text import slugify
 from datetime import timedelta
 
 User = settings.AUTH_USER_MODEL
@@ -1142,6 +1143,53 @@ class TenantBookingSettings(UUIDMixin, TimestampMixin):
             }
         )
         return settings_obj
+
+
+class Modality(UUIDMixin, TimestampMixin, TenantMixin):
+    class AvailabilityStatus(models.TextChoices):
+        AVAILABLE = 'available', 'Available'
+        COMING_SOON = 'coming_soon', 'Coming Soon'
+        UNAVAILABLE = 'unavailable', 'Unavailable'
+
+    name = models.CharField(max_length=150)
+    slug = models.SlugField(max_length=160)
+    description = models.TextField(blank=True)
+    image = models.ImageField(upload_to='modalities/%Y/%m/', blank=True, null=True)
+    image_url = models.URLField(max_length=500, blank=True, null=True)
+    availability_status = models.CharField(
+        max_length=20,
+        choices=AvailabilityStatus.choices,
+        default=AvailabilityStatus.COMING_SOON,
+        db_index=True,
+    )
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+
+    class Meta:
+        ordering = ['display_order', 'name']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['tenant', 'slug'],
+                name='unique_modality_slug_per_tenant',
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=['tenant', 'is_active', 'availability_status', 'display_order'],
+                name='sched_mod_public_idx',
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self.slug and self.name:
+            self.slug = slugify(self.name)[:160]
+        elif self.slug:
+            self.slug = slugify(self.slug)[:160]
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.name} ({self.availability_status})"
+
 
 
 

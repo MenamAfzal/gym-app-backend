@@ -13,10 +13,16 @@ from apps.payments.checkout_views import (
     SessionSignedAgreementView,
     SessionVerifyOTPView,
 )
+from apps.scheduling.modality_views import (
+    PublicModalityDetailView,
+    PublicModalityListView,
+)
 
 urlpatterns = [
     path('gym/<str:tenant_identifier>/', PublicGymInfoView.as_view(), name='checkout-gym-info'),
     path('gym/<str:tenant_identifier>/packages/', PublicGymPackagesView.as_view(), name='checkout-gym-packages'),
+    path('gym/<str:tenant_identifier>/modalities/', PublicModalityListView.as_view(), name='checkout-gym-modalities'),
+    path('gym/<str:tenant_identifier>/modalities/<str:modality_identifier>/', PublicModalityDetailView.as_view(), name='checkout-gym-modality-detail'),
     path('sessions/', CreateCheckoutSessionView.as_view(), name='checkout-create-session'),
     path('sessions/<uuid:session_id>/', CheckoutSessionDetailView.as_view(), name='checkout-session-detail'),
     path('sessions/<uuid:session_id>/otp/resend/', SessionResendOTPView.as_view(), name='checkout-session-otp-resend'),

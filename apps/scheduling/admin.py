@@ -4,7 +4,7 @@ from .models import (
     RecurrenceRule, ClassSession, Booking, Appointment, Waitlist,
     SubstituteRequest, PackageType, Package, Payment, CancellationPolicy,
     StaffClientAssignment, TenantBookingSettings,
-    Event, EventSession, EventEnrollment
+    Event, EventSession, EventEnrollment, Modality
 )
 
 class TenantAdminMixin:
@@ -195,3 +195,12 @@ class StaffClientAssignmentAdmin(TenantAdminMixin, admin.ModelAdmin):
 class TenantBookingSettingsAdmin(admin.ModelAdmin):
     list_display = ('tenant', 'session_late_cancellation_hours', 'session_booking_credits', 'appointment_late_cancellation_hours', 'appointment_booking_credits')
     search_fields = ('tenant__name',)
+
+
+@admin.register(Modality)
+class ModalityAdmin(TenantAdminMixin, admin.ModelAdmin):
+    list_display = ('name', 'slug', 'availability_status', 'display_order', 'is_active', 'tenant')
+    list_filter = ('availability_status', 'is_active', 'tenant')
+    search_fields = ('name', 'slug', 'description')
+    ordering = ('display_order', 'name')
+

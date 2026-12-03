@@ -10,6 +10,11 @@ from .views import (
     ClientBookingPreferenceView, EventViewSet, EventEnrollmentViewSet,
     TenantBookingSettingsView, FreeCreditGrantViewSet
 )
+from .modality_views import (
+    ModalityViewSet,
+    PublicModalityDetailView,
+    PublicModalityListView,
+)
 
 router = DefaultRouter()
 router.register(r'locations', LocationViewSet, basename='location')
@@ -34,6 +39,7 @@ router.register(r'packages', PackageViewSet, basename='package')
 router.register(r'free-credits', FreeCreditGrantViewSet, basename='free-credit')
 router.register(r'staff-assignments', StaffAssignmentViewSet, basename='staff-assignment')
 router.register(r'facility-access', FacilityAccessViewSet, basename='facility-access')
+router.register(r'modalities', ModalityViewSet, basename='modality')
 
 urlpatterns = [
     # Nested Glofox endpoints
@@ -51,6 +57,8 @@ urlpatterns = [
     path('booking-preferences/', ClientBookingPreferenceView.as_view(), name='client-booking-preferences'),
     path('client/booking-preferences/', ClientBookingPreferenceView.as_view(), name='client-booking-preferences-alt'),
     path('preferences/', ClientBookingPreferenceView.as_view(), name='client-preferences'),
+    path('public/gym/<str:tenant_identifier>/modalities/', PublicModalityListView.as_view(), name='public-modality-list'),
+    path('public/gym/<str:tenant_identifier>/modalities/<str:modality_identifier>/', PublicModalityDetailView.as_view(), name='public-modality-detail'),
     path('', include(router.urls)),
     path('reports/', ReportsView.as_view(), name='reports'),
 ]
