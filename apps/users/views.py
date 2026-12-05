@@ -16,6 +16,7 @@ from django.contrib.auth.hashers import make_password
 from django.utils import timezone
 
 from apps.users.serializers import (
+    AddMemberSerializer,
     ChangePasswordSerializer,
     CustomTokenObtainPairSerializer,
     CustomTokenRefreshSerializer,
@@ -54,6 +55,163 @@ def is_admin_or_manager(user):
         UserRole.GYM_MANAGER,
         UserRole.PLATFORM_ADMIN,
     ]
+
+
+def _parse_iso_date(raw_val):
+    if not raw_val:
+        return None
+    from django.utils.dateparse import parse_date, parse_datetime
+    dt = parse_datetime(str(raw_val))
+    if dt:
+        return dt.date()
+    return parse_date(str(raw_val))
+
+
+def _apply_client_filters(queryset, query_params, tenant=None):
+    """
+    Applies FitVorx Clients tab search filters:
+    - search (name, email, nickname, phone)
+    - membership_type / package_type / package_type_id
+    - membership_status / status (live/active, frozen, cancelled/canceled, past_due, expired, none)
+    - joined_from / joined_to (or joined_date_from / joined_date_to)
+    - expiry_from / expiry_to (or expiry_date_from / expiry_date_to)
+    - tag / tags (matches User.tags JSON list)
+    - last_seen_from / last_seen_to (latest facility check-in, class check-in, or login)
+    - lead_source
+    - parq_completed
+    """
+    import uuid as _uuid
+    from datetime import datetime, time
+    from django.db.models import Q, Max, F
+    from django.db.models.functions import Greatest, Coalesce
+    from apps.scheduling.models import Package
+
+    now = timezone.now()
+
+    search_query = query_params.get('search')
+    if search_query:
+        queryset = queryset.filter(
+            Q(email__icontains=search_query) |
+            Q(first_name__icontains=search_query) |
+            Q(last_name__icontains=search_query) |
+            Q(profile__first_name__icontains=search_query) |
+            Q(profile__last_name__icontains=search_query) |
+            Q(profile__nickname__icontains=search_query) |
+            Q(profile__phone_number__icontains=search_query)
+        )
+
+    lead_source = query_params.get('lead_source')
+    if lead_source:
+        queryset = queryset.filter(lead_source__iexact=lead_source.strip())
+
+    parq_param = query_params.get('parq_completed')
+    if parq_param is not None and str(parq_param).strip() != '':
+        val = str(parq_param).strip().lower() in ('true', '1', 'yes')
+        queryset = queryset.filter(profile__parq_completed=val)
+
+    # Joined date range
+    joined_from = _parse_iso_date(query_params.get('joined_from') or query_params.get('joined_date_from'))
+    joined_to = _parse_iso_date(query_params.get('joined_to') or query_params.get('joined_date_to'))
+    if joined_from:
+        queryset = queryset.filter(date_joined__date__gte=joined_from)
+    if joined_to:
+        queryset = queryset.filter(date_joined__date__lte=joined_to)
+
+    # Package-based filters (membership_type, membership_status, expiry_from/to)
+    pkg_qs = Package.all_objects.filter(tenant=tenant) if tenant else Package.all_objects.all()
+
+    membership_type = (
+        query_params.get('membership_type')
+        or query_params.get('package_type')
+        or query_params.get('package_type_id')
+    )
+    if membership_type:
+        mt_str = str(membership_type).strip()
+        try:
+            _uuid.UUID(mt_str)
+            matching_client_ids = pkg_qs.filter(package_type_id=mt_str).values_list('client_id', flat=True)
+        except ValueError:
+            matching_client_ids = pkg_qs.filter(
+                Q(package_type__name__icontains=mt_str) | Q(package_type__service_type__iexact=mt_str)
+            ).values_list('client_id', flat=True)
+        queryset = queryset.filter(id__in=matching_client_ids)
+
+    membership_status = (
+        query_params.get('membership_status')
+        or query_params.get('status')
+    )
+    if membership_status:
+        ms = str(membership_status).strip().lower()
+        if ms in ('live', 'active'):
+            ids = pkg_qs.filter(status='active', expires_at__gte=now).values_list('client_id', flat=True)
+            queryset = queryset.filter(id__in=ids)
+        elif ms == 'frozen':
+            ids = pkg_qs.filter(status='frozen').values_list('client_id', flat=True)
+            queryset = queryset.filter(id__in=ids)
+        elif ms in ('cancelled', 'canceled'):
+            ids = pkg_qs.filter(status='canceled').values_list('client_id', flat=True)
+            queryset = queryset.filter(id__in=ids)
+        elif ms == 'past_due':
+            ids = pkg_qs.filter(status='past_due').values_list('client_id', flat=True)
+            queryset = queryset.filter(id__in=ids)
+        elif ms == 'expired':
+            active_ids = pkg_qs.filter(status='active', expires_at__gte=now).values_list('client_id', flat=True)
+            expired_ids = pkg_qs.filter(expires_at__lt=now).values_list('client_id', flat=True)
+            queryset = queryset.filter(id__in=expired_ids).exclude(id__in=active_ids)
+        elif ms == 'none':
+            any_ids = pkg_qs.values_list('client_id', flat=True)
+            queryset = queryset.exclude(id__in=any_ids)
+
+    expiry_from = _parse_iso_date(query_params.get('expiry_from') or query_params.get('expiry_date_from'))
+    expiry_to = _parse_iso_date(query_params.get('expiry_to') or query_params.get('expiry_date_to'))
+    if expiry_from or expiry_to:
+        exp_qs = pkg_qs
+        if expiry_from:
+            exp_qs = exp_qs.filter(expires_at__date__gte=expiry_from)
+        if expiry_to:
+            exp_qs = exp_qs.filter(expires_at__date__lte=expiry_to)
+        queryset = queryset.filter(id__in=exp_qs.values_list('client_id', flat=True))
+
+    # Tag filter (works identically on SQLite and PostgreSQL)
+    raw_tags = query_params.get('tags') or query_params.get('tag')
+    if raw_tags:
+        wanted = {t.strip().lower() for t in str(raw_tags).split(',') if t.strip()}
+        if wanted:
+            matched_ids = [
+                uid for uid, utags in queryset.values_list('id', 'tags')
+                if isinstance(utags, list) and any(str(t).strip().lower() in wanted for t in utags)
+            ]
+            queryset = queryset.filter(id__in=matched_ids)
+
+    # Last seen date range (facility check-in, class check-in, or last_login)
+    last_seen_from = _parse_iso_date(query_params.get('last_seen_from') or query_params.get('last_seen_date_from'))
+    last_seen_to = _parse_iso_date(query_params.get('last_seen_to') or query_params.get('last_seen_date_to'))
+    if last_seen_from or last_seen_to:
+        from apps.scheduling.models import FacilityAccessLog, Booking
+        cand_rows = list(queryset.values_list('id', 'last_login'))
+        cand_ids = [uid for uid, _ in cand_rows]
+        fac_map = dict(
+            FacilityAccessLog.all_objects.filter(client_id__in=cand_ids)
+            .values('client_id').annotate(last=Max('checked_in_at')).values_list('client_id', 'last')
+        )
+        bkg_map = dict(
+            Booking.all_objects.filter(client_id__in=cand_ids, checked_in_at__isnull=False)
+            .values('client_id').annotate(last=Max('checked_in_at')).values_list('client_id', 'last')
+        )
+        matched_ids = []
+        for uid, last_login in cand_rows:
+            ts_list = [t for t in (last_login, fac_map.get(uid), bkg_map.get(uid)) if t is not None]
+            if not ts_list:
+                continue
+            ls_date = max(ts_list).date()
+            if last_seen_from and ls_date < last_seen_from:
+                continue
+            if last_seen_to and ls_date > last_seen_to:
+                continue
+            matched_ids.append(uid)
+        queryset = queryset.filter(id__in=matched_ids)
+
+    return queryset.distinct()
 
 
 class UserViewSet(viewsets.ModelViewSet):
@@ -100,6 +258,7 @@ class UserViewSet(viewsets.ModelViewSet):
                     Q(profile__primary_location_id__in=manager_loc_ids)
                 ).distinct()
 
+        qs = _apply_client_filters(qs, self.request.query_params, tenant=getattr(self.request.user, 'tenant', None))
         return qs
 
     def create(self, request, *args, **kwargs):
@@ -141,7 +300,119 @@ class UserViewSet(viewsets.ModelViewSet):
                 postal_code=data.get('postal_code'),
                 emergency_contact_name=data.get('emergency_contact_name'),
                 emergency_contact_phone=data.get('emergency_contact_phone'),
+                referral_code=data.get('referral_code'),
             )
+            self._apply_extra_member_fields(new_user, data, target_tenant, assigned_by=request.user)
+            return Response(UserSerializer(new_user).data, status=status.HTTP_201_CREATED)
+        except ValidationError as e:
+            return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+    def _apply_extra_member_fields(self, user, data, tenant, assigned_by=None):
+        """Persist tags, lead_source, lifecycle_status, PAR-Q, hourly_rate, referred_by, and optional initial package."""
+        user_update_fields = []
+        if data.get('tags') is not None and data.get('tags') != []:
+            user.tags = data['tags']
+            user_update_fields.append('tags')
+        if data.get('lead_source'):
+            user.lead_source = data['lead_source']
+            user_update_fields.append('lead_source')
+        if data.get('lifecycle_status'):
+            user.lifecycle_status = data['lifecycle_status']
+            user_update_fields.append('lifecycle_status')
+        if user_update_fields:
+            user.save(update_fields=user_update_fields)
+
+        profile = getattr(user, 'profile', None)
+        if profile:
+            prof_update_fields = []
+            if data.get('parq_completed'):
+                profile.parq_completed = True
+                profile.parq_completed_at = timezone.now()
+                prof_update_fields.extend(['parq_completed', 'parq_completed_at'])
+            if data.get('parq_notes'):
+                profile.parq_notes = data['parq_notes']
+                prof_update_fields.append('parq_notes')
+            if data.get('hourly_rate') is not None:
+                profile.hourly_rate = data['hourly_rate']
+                prof_update_fields.append('hourly_rate')
+            if prof_update_fields:
+                profile.save(update_fields=prof_update_fields)
+
+        if data.get('referred_by_id'):
+            try:
+                from apps.rewards.referral_discount_service import ReferralDiscountService
+                ReferralDiscountService.assign_referrer_to_member(
+                    tenant=tenant,
+                    member=user,
+                    referrer_id=data['referred_by_id'],
+                )
+            except Exception:
+                pass
+
+        if data.get('package_type_id') and tenant:
+            from apps.scheduling.models import PackageType, Package, PackageGrantSource
+            from datetime import timedelta
+            pkg_type = PackageType.all_objects.filter(id=data['package_type_id'], tenant=tenant).first()
+            if pkg_type:
+                Package.all_objects.create(
+                    tenant=tenant,
+                    client=user,
+                    package_type=pkg_type,
+                    credits_remaining=pkg_type.credit_count,
+                    total_credits_allocated=pkg_type.credit_count,
+                    expires_at=timezone.now() + timedelta(days=pkg_type.validity_days),
+                    price=pkg_type.price,
+                    status='active',
+                    grant_source=PackageGrantSource.PURCHASE,
+                    assigned_by=assigned_by,
+                )
+                try:
+                    from apps.rewards.referral_discount_service import ReferralDiscountService
+                    ReferralDiscountService.recalculate_for_referee(user)
+                except Exception:
+                    pass
+
+    @action(detail=False, methods=['post'], url_path='add-member', permission_classes=[IsGymStaffOrOwner])
+    def add_member(self, request):
+        """
+        Staff-facing "Add New Member" endpoint for reception / phone sign-ups.
+        Password is optional (auto-generated if omitted) and role defaults to 'client'.
+        """
+        import secrets
+        input_serializer = AddMemberSerializer(data=request.data, context={'request': request})
+        input_serializer.is_valid(raise_exception=True)
+        data = input_serializer.validated_data
+        target_tenant = getattr(request, 'tenant', None) or getattr(request.user, 'tenant', None)
+        password = data.get('password') or secrets.token_urlsafe(12)
+        try:
+            new_user = UserService.create_user_with_profile(
+                email=data['email'],
+                password=password,
+                role=UserRole.CLIENT,
+                tenant=target_tenant,
+                location_ids=data.get('location_ids'),
+                nickname=data.get('nickname'),
+                bio=data.get('bio'),
+                profile_image=data.get('profile_image'),
+                first_name=data.get('first_name'),
+                last_name=data.get('last_name'),
+                phone_number=data.get('phone_number'),
+                date_of_birth=data.get('date_of_birth'),
+                gender=data.get('gender'),
+                height=data.get('height'),
+                weight=data.get('weight'),
+                height_unit=data.get('height_unit', ''),
+                weight_unit=data.get('weight_unit', ''),
+                date_unit=data.get('date_unit', ''),
+                address=data.get('address'),
+                city=data.get('city'),
+                country=data.get('country'),
+                postal_code=data.get('postal_code'),
+                emergency_contact_name=data.get('emergency_contact_name'),
+                emergency_contact_phone=data.get('emergency_contact_phone'),
+                referral_code=data.get('referral_code'),
+            )
+            self._apply_extra_member_fields(new_user, data, target_tenant, assigned_by=request.user)
             return Response(UserSerializer(new_user).data, status=status.HTTP_201_CREATED)
         except ValidationError as e:
             return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
@@ -290,18 +561,9 @@ class UserViewSet(viewsets.ModelViewSet):
         user_id = request.query_params.get('id')
         if user_id:
             queryset = queryset.filter(id=user_id)
-        
-        # Support search
-        search_query = request.query_params.get('search')
-        if search_query:
-            from django.db.models import Q
-            queryset = queryset.filter(
-                Q(email__icontains=search_query) |
-                Q(first_name__icontains=search_query) |
-                Q(last_name__icontains=search_query) |
-                Q(profile__nickname__icontains=search_query) |
-                Q(profile__phone_number__icontains=search_query)
-            )
+
+        tenant = self.request.user.tenant
+        queryset = _apply_client_filters(queryset, request.query_params, tenant=tenant)
 
         from apps.scheduling.models import ClassSession, Appointment
         ClassSession.auto_complete_past_sessions()
@@ -318,13 +580,13 @@ class UserViewSet(viewsets.ModelViewSet):
             from apps.scheduling.models import Booking, Package, FacilityAccessLog, Waitlist
             
             # Fetch all matching packages
-            packages = Package.objects.filter(client_id__in=user_ids).select_related('package_type')
+            packages = Package.all_objects.filter(tenant=tenant, client_id__in=user_ids).select_related('package_type')
             packages_map = {}
             for p in packages:
                 packages_map.setdefault(p.client_id, []).append(p)
                 
             # Fetch all bookings
-            bookings = Booking.objects.filter(client_id__in=user_ids).select_related(
+            bookings = Booking.all_objects.filter(tenant=tenant, client_id__in=user_ids).select_related(
                 'session', 'session__template', 'session__template__location', 'session__room', 'session__staff', 'session__staff__profile'
             )
             bookings_map = {}
@@ -332,7 +594,7 @@ class UserViewSet(viewsets.ModelViewSet):
                 bookings_map.setdefault(b.client_id, []).append(b)
                 
             # Fetch all appointments
-            appointments = Appointment.objects.filter(client_id__in=user_ids).select_related(
+            appointments = Appointment.all_objects.filter(tenant=tenant, client_id__in=user_ids).select_related(
                 'provider', 'provider__profile', 'location', 'room'
             )
             appointments_map = {}
@@ -340,13 +602,13 @@ class UserViewSet(viewsets.ModelViewSet):
                 appointments_map.setdefault(a.client_id, []).append(a)
                 
             # Fetch all logs
-            logs = FacilityAccessLog.objects.filter(client_id__in=user_ids).select_related('location')
+            logs = FacilityAccessLog.all_objects.filter(tenant=tenant, client_id__in=user_ids).select_related('location')
             logs_map = {}
             for log in logs:
                 logs_map.setdefault(log.client_id, []).append(log)
                 
             # Fetch waitlists
-            waitlists = Waitlist.objects.filter(client_id__in=user_ids).select_related('session', 'session__template')
+            waitlists = Waitlist.all_objects.filter(tenant=tenant, client_id__in=user_ids).select_related('session', 'session__template')
             waitlists_map = {}
             for w in waitlists:
                 waitlists_map.setdefault(w.client_id, []).append(w)

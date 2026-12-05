@@ -1,4 +1,5 @@
 import uuid
+from decimal import Decimal
 from django.db import models
 from django.conf import settings
 from django.utils.translation import gettext_lazy as _
@@ -468,6 +469,7 @@ class Package(UUIDMixin, TimestampMixin, TenantMixin):
     """
     STATUS_CHOICES = [
         ('active', 'Active'),
+        ('frozen', 'Frozen'),
         ('past_due', 'Past Due'),
         ('canceled', 'Canceled'),
     ]
@@ -512,6 +514,18 @@ class Package(UUIDMixin, TimestampMixin, TenantMixin):
     total_credits_allocated = models.PositiveIntegerField(
         null=True, blank=True,
         help_text="Frozen snapshot of total credits granted upon purchase/assignment"
+    )
+    frozen_at = models.DateTimeField(null=True, blank=True, help_text="Timestamp when membership was frozen")
+    freeze_end_date = models.DateField(null=True, blank=True, help_text="Scheduled date to unfreeze membership")
+    freeze_reason = models.TextField(blank=True, default='', help_text="Reason for freezing the membership")
+    cancelled_at = models.DateTimeField(null=True, blank=True, help_text="Timestamp when membership was cancelled")
+    referral_discount_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, default=0,
+        help_text="Current stacked monthly referral discount applied to this subscription"
+    )
+    stripe_referral_coupon_id = models.CharField(
+        max_length=255, blank=True, default='',
+        help_text="Active Stripe Coupon ID applied for stacked referral discounts"
     )
 
     class Meta:
@@ -717,9 +731,18 @@ class Payment(UUIDMixin, TimestampMixin, TenantMixin):
         ('refunded', 'Refunded'),
         ('past_due', 'Past Due'),
     ]
+    PAYMENT_METHOD_CHOICES = [
+        ('card', 'Card'),
+        ('cash', 'Cash'),
+        ('direct_debit', 'Direct Debit'),
+        ('bank_transfer', 'Bank Transfer'),
+        ('other', 'Other'),
+    ]
     client = models.ForeignKey(User, on_delete=models.CASCADE, related_name='payments')
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     type = models.CharField(max_length=20, choices=TYPE_CHOICES)
+    payment_method = models.CharField(max_length=20, choices=PAYMENT_METHOD_CHOICES, default='card')
+    handled_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='handled_payments')
     related_booking = models.ForeignKey(Booking, on_delete=models.SET_NULL, null=True, blank=True, related_name='payments')
     package = models.ForeignKey('Package', on_delete=models.SET_NULL, null=True, blank=True, related_name='payments')
     package_type = models.ForeignKey('PackageType', on_delete=models.SET_NULL, null=True, blank=True, related_name='payments')
@@ -829,6 +852,36 @@ class FacilityAccessLog(UUIDMixin, TimestampMixin, TenantMixin):
 
     def __str__(self):
         return f"{self.client.email} at {self.location.name} (In: {self.checked_in_at})"
+
+
+class StaffAttendanceLog(UUIDMixin, TimestampMixin, TenantMixin):
+    """
+    Tracks staff clock-in and clock-out times for attendance-based payroll reporting.
+    """
+    staff = models.ForeignKey(User, on_delete=models.CASCADE, related_name='staff_attendance_logs')
+    location = models.ForeignKey(Location, on_delete=models.SET_NULL, null=True, blank=True, related_name='staff_attendance_logs')
+    checked_in_at = models.DateTimeField()
+    checked_out_at = models.DateTimeField(null=True, blank=True)
+    hourly_rate_snapshot = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    notes = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['-checked_in_at']
+        indexes = [
+            models.Index(fields=['tenant', 'checked_in_at'], name='sched_stfatt_tenant_in_idx'),
+            models.Index(fields=['staff', 'checked_in_at'], name='sched_stfatt_staff_in_idx'),
+        ]
+
+    @property
+    def hours_worked(self):
+        if not self.checked_in_at or not self.checked_out_at:
+            return Decimal('0.00')
+        delta = self.checked_out_at - self.checked_in_at
+        hours = max(delta.total_seconds(), 0) / 3600.0
+        return Decimal(str(round(hours, 2)))
+
+    def __str__(self):
+        return f"{self.staff.email} shift ({self.checked_in_at})"
 
 
 class ClientBookingPreference(UUIDMixin, TimestampMixin, TenantMixin):

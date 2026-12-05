@@ -182,6 +182,25 @@ class UserProfile(UUIDMixin, TimestampMixin):
     
     # Referral Tracking
     referral_code = models.CharField(max_length=30, blank=True, null=True, db_index=True, help_text="Unique member referral code")
+    referred_by = models.ForeignKey(
+        'users.User',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='referred_member_profiles',
+        help_text="Existing member who referred this client"
+    )
+
+    # PAR-Q Health Questionnaire Tracking
+    parq_completed = models.BooleanField(default=False, help_text="Whether member has completed the PAR-Q health questionnaire")
+    parq_completed_at = models.DateTimeField(null=True, blank=True, help_text="Timestamp when PAR-Q was completed")
+    parq_notes = models.TextField(blank=True, default='', help_text="Optional PAR-Q notes or medical clearance details")
+
+    # Staff Payroll
+    hourly_rate = models.DecimalField(
+        max_digits=8, decimal_places=2, null=True, blank=True,
+        help_text="Hourly pay rate for staff attendance payroll calculations"
+    )
 
     # Personal Information
     first_name = models.CharField(max_length=100, blank=True, help_text="User's first name")

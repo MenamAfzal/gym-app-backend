@@ -14,6 +14,11 @@ from apps.rewards.views import (
     ClientReferralView, ReferralResolveView, ReferralJoinLandingView,
     ClientChallengeViewSet,
 )
+from apps.rewards.referral_discount_views import (
+    AssignReferrerView,
+    ReferralDiscountConfigView,
+    ReferralDiscountStatusView,
+)
 
 router_admin = DefaultRouter()
 router_admin.register(r'programs', AdminRewardProgramViewSet, basename='admin-reward-programs')
@@ -45,6 +50,9 @@ urlpatterns = [
     path('client/referrals/complete/', ClientReferralView.as_view(), name='client-reward-referrals-complete'),
     path('client/referrals/redeem/', ClientReferralView.as_view(), name='client-reward-referrals-redeem'),
     path('referrals/resolve/', ReferralResolveView.as_view(), name='referral-resolve'),
+    path('referral-discount/config/', ReferralDiscountConfigView.as_view(), name='referral-discount-config'),
+    path('referral-discount/assign-referrer/', AssignReferrerView.as_view(), name='referral-discount-assign-referrer'),
+    path('referral-discount/status/', ReferralDiscountStatusView.as_view(), name='referral-discount-status'),
     path('join/<str:code>/', ReferralJoinLandingView.as_view(), name='referral-join-landing-code'),
     path('join/<str:code>', ReferralJoinLandingView.as_view(), name='referral-join-landing-code-no-slash'),
     path('join/', ReferralJoinLandingView.as_view(), name='referral-join-landing'),

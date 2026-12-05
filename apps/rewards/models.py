@@ -5,6 +5,7 @@ Multi-tenant, dynamic, rule-driven rewards, points, badges, tiers, streaks,
 and catalog redemption engine.
 """
 import uuid
+from decimal import Decimal
 from django.db import models
 from django.conf import settings
 from django.utils.translation import gettext_lazy as _
@@ -723,3 +724,30 @@ class ClientReferral(TenantAwareModel):
     def __str__(self):
         referee_identifier = self.referee.email if self.referee else (self.referee_email or "Unknown")
         return f"{self.referrer.email} -> {referee_identifier} ({self.status})"
+
+
+class TenantReferralDiscountConfig(TenantAwareModel):
+    """
+    Per-tenant configuration for automatic stacked recurring referral discounts
+    (e.g. £5 off monthly membership per active referred member).
+    """
+    is_enabled = models.BooleanField(default=True)
+    discount_amount_per_referral = models.DecimalField(
+        max_digits=8, decimal_places=2, default=Decimal('5.00'),
+        help_text="Monthly discount granted per active referred member (e.g. 5.00 for £5)"
+    )
+    currency = models.CharField(max_length=10, default='gbp')
+    max_discount_amount = models.DecimalField(
+        max_digits=8, decimal_places=2, null=True, blank=True,
+        help_text="Optional cap on total stacked monthly referral discount"
+    )
+
+    class Meta:
+        verbose_name = _('Tenant Referral Discount Config')
+        verbose_name_plural = _('Tenant Referral Discount Configs')
+        constraints = [
+            models.UniqueConstraint(fields=['tenant'], name='unique_tenant_referral_discount_config')
+        ]
+
+    def __str__(self):
+        return f"Referral Discount ({self.tenant}): {self.currency.upper()} {self.discount_amount_per_referral}/referral"

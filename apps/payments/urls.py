@@ -18,6 +18,8 @@ from .views import (
     TenantSubscriptionPlatformFeaturesView,
     PackageCheckoutView,
     PackageCancelView,
+    PackageFreezeView,
+    PackageUnfreezeView,
     TenantFinanceSummaryAPIView,
     TenantPayoutListView,
     PlatformTenantFinanceBreakdownAPIView,
@@ -149,6 +151,16 @@ urlpatterns = [
         'packages/<uuid:package_id>/cancel/',
         PackageCancelView.as_view(),
         name='package-cancel',
+    ),
+    path(
+        'packages/<uuid:package_id>/freeze/',
+        PackageFreezeView.as_view(),
+        name='package-freeze',
+    ),
+    path(
+        'packages/<uuid:package_id>/unfreeze/',
+        PackageUnfreezeView.as_view(),
+        name='package-unfreeze',
     ),
 
     # ------------------------------------------------------------------ #

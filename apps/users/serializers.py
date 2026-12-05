@@ -46,8 +46,12 @@ class UserProfileSerializer(serializers.ModelSerializer):
             # Emergency Contact
             'emergency_contact_name', 'emergency_contact_phone',
             'is_available_for_scheduling',
+            # Referral, PAR-Q & Staff Payroll
+            'referral_code', 'referred_by',
+            'parq_completed', 'parq_completed_at', 'parq_notes',
+            'hourly_rate',
         ]
-        read_only_fields = ['id', 'created_at']
+        read_only_fields = ['id', 'created_at', 'referral_code']
 
     def to_internal_value(self, data):
         data_copy = data.copy() if hasattr(data, 'copy') else dict(data)
@@ -68,8 +72,12 @@ class UserSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = User
-        fields = ['id', 'email', 'role', 'profile', 'assigned_locations', 'date_joined', 'is_active']
-        read_only_fields = ['id', 'email', 'role', 'assigned_locations', 'date_joined', 'is_active']
+        fields = [
+            'id', 'email', 'role', 'profile', 'assigned_locations',
+            'date_joined', 'last_login', 'is_active',
+            'lifecycle_status', 'lead_source', 'tags',
+        ]
+        read_only_fields = ['id', 'email', 'role', 'assigned_locations', 'date_joined', 'last_login', 'is_active']
 
     def get_assigned_locations(self, obj):
         if not hasattr(obj, 'staff_locations'):
@@ -130,8 +138,16 @@ class CreateUserSerializer(serializers.Serializer):
     emergency_contact_phone = serializers.CharField(required=False, allow_blank=True, max_length=20)
     is_available_for_scheduling = serializers.BooleanField(required=False, default=False)
 
-    # Referral Tracking
+    # Referral Tracking & CRM / PAR-Q / Staff Fields
     referral_code = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    referred_by_id = serializers.UUIDField(required=False, allow_null=True)
+    tags = serializers.ListField(child=serializers.CharField(), required=False, default=list)
+    lead_source = serializers.CharField(required=False, allow_blank=True, default='')
+    lifecycle_status = serializers.CharField(required=False, allow_blank=True, default='')
+    parq_completed = serializers.BooleanField(required=False, default=False)
+    parq_notes = serializers.CharField(required=False, allow_blank=True, default='')
+    hourly_rate = serializers.DecimalField(max_digits=8, decimal_places=2, required=False, allow_null=True)
+    package_type_id = serializers.UUIDField(required=False, allow_null=True)
 
     def to_internal_value(self, data):
         data_copy = data.copy() if hasattr(data, 'copy') else dict(data)
@@ -173,6 +189,15 @@ class CreateUserSerializer(serializers.Serializer):
 
         attrs['location_ids'] = clean_loc_ids
         return attrs
+
+
+class AddMemberSerializer(CreateUserSerializer):
+    """
+    Staff-facing serializer for adding a new gym member at reception or over the phone.
+    Password is optional (auto-generated if omitted) and role defaults to 'client'.
+    """
+    password = serializers.CharField(write_only=True, min_length=8, required=False, allow_blank=True)
+    role = serializers.ChoiceField(choices=UserRole.choices, required=False, default=UserRole.CLIENT)
     
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     """
@@ -359,8 +384,16 @@ class RegistrationInitSerializer(serializers.Serializer):
     location_id = serializers.UUIDField(required=False, allow_null=True)
     locations = serializers.ListField(required=False, allow_empty=True)
 
-    # Referral Tracking
+    # Referral Tracking & CRM / PAR-Q / Staff Fields
     referral_code = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    referred_by_id = serializers.UUIDField(required=False, allow_null=True)
+    tags = serializers.ListField(child=serializers.CharField(), required=False, default=list)
+    lead_source = serializers.CharField(required=False, allow_blank=True, default='')
+    lifecycle_status = serializers.CharField(required=False, allow_blank=True, default='')
+    parq_completed = serializers.BooleanField(required=False, default=False)
+    parq_notes = serializers.CharField(required=False, allow_blank=True, default='')
+    hourly_rate = serializers.DecimalField(max_digits=8, decimal_places=2, required=False, allow_null=True)
+    package_type_id = serializers.UUIDField(required=False, allow_null=True)
 
     def to_internal_value(self, data):
         data_copy = data.copy() if hasattr(data, 'copy') else dict(data)
@@ -445,8 +478,12 @@ class UserSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = User
-        fields = ['id', 'email', 'role', 'profile', 'assigned_locations', 'date_joined', 'is_active']
-        read_only_fields = ['id', 'email', 'role', 'assigned_locations', 'date_joined', 'is_active']
+        fields = [
+            'id', 'email', 'role', 'profile', 'assigned_locations',
+            'date_joined', 'last_login', 'is_active',
+            'lifecycle_status', 'lead_source', 'tags',
+        ]
+        read_only_fields = ['id', 'email', 'role', 'assigned_locations', 'date_joined', 'last_login', 'is_active']
 
     def get_assigned_locations(self, obj):
         if not hasattr(obj, 'staff_locations'):
@@ -544,6 +581,8 @@ class ForgotPasswordVerifySerializer(serializers.Serializer):
 
 class ClientDetailedSchedulingSerializer(serializers.ModelSerializer):
     profile = UserProfileSerializer(read_only=True)
+    last_seen = serializers.SerializerMethodField()
+    membership_status = serializers.SerializerMethodField()
     stats = serializers.SerializerMethodField()
     next_class_session = serializers.SerializerMethodField()
     previous_class_session = serializers.SerializerMethodField()
@@ -558,12 +597,44 @@ class ClientDetailedSchedulingSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = [
-            'id', 'email', 'role', 'profile', 'date_joined', 'is_active',
+            'id', 'email', 'role', 'profile', 'date_joined', 'last_login', 'is_active',
+            'lifecycle_status', 'lead_source', 'tags', 'last_seen', 'membership_status',
             'stats', 'next_class_session', 'previous_class_session',
             'next_appointment', 'previous_appointment', 'packages',
             'bookings', 'appointments', 'facility_access_logs', 'waitlists'
         ]
         read_only_fields = fields
+
+    def get_last_seen(self, obj):
+        timestamps = []
+        if obj.last_login:
+            timestamps.append(obj.last_login)
+        for log in getattr(obj, 'prefetched_logs', []):
+            if log.checked_in_at:
+                timestamps.append(log.checked_in_at)
+        for b in getattr(obj, 'prefetched_bookings', []):
+            if b.checked_in_at:
+                timestamps.append(b.checked_in_at)
+        return max(timestamps).isoformat() if timestamps else None
+
+    def get_membership_status(self, obj):
+        from django.utils import timezone
+        now = timezone.now()
+        pkgs = getattr(obj, 'prefetched_packages', list(obj.packages.all()))
+        if not pkgs:
+            return 'none'
+        statuses = {p.status for p in pkgs}
+        if any(p.status == 'active' and p.expires_at >= now for p in pkgs):
+            return 'live'
+        if 'frozen' in statuses:
+            return 'frozen'
+        if 'past_due' in statuses:
+            return 'past_due'
+        if 'canceled' in statuses:
+            return 'cancelled'
+        if all(p.expires_at < now for p in pkgs):
+            return 'expired'
+        return 'none'
 
     def get_stats(self, obj):
         from django.utils import timezone
@@ -684,10 +755,18 @@ class ClientDetailedSchedulingSerializer(serializers.ModelSerializer):
         all_packages = getattr(obj, 'prefetched_packages', list(obj.packages.all()))
         return [{
             "id": str(p.id),
+            "package_type_id": str(p.package_type_id),
             "package_type_name": p.package_type.name,
+            "service_type": getattr(p.package_type, 'service_type', ''),
+            "status": p.status,
+            "price": str(p.price) if p.price is not None else str(p.package_type.price),
+            "referral_discount_amount": str(getattr(p, 'referral_discount_amount', 0) or 0),
             "credits_remaining": p.credits_remaining,
             "purchased_at": p.purchased_at.isoformat(),
-            "expires_at": p.expires_at.isoformat()
+            "expires_at": p.expires_at.isoformat(),
+            "frozen_at": p.frozen_at.isoformat() if p.frozen_at else None,
+            "freeze_end_date": p.freeze_end_date.isoformat() if p.freeze_end_date else None,
+            "cancelled_at": p.cancelled_at.isoformat() if p.cancelled_at else None,
         } for p in all_packages]
 
     def get_bookings(self, obj):

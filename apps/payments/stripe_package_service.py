@@ -394,6 +394,12 @@ class StripePackageService:
             except Exception as ghl_exc:
                 logger.warning("GHL checkout session event dispatch failed for package %s: %s", package.id, ghl_exc)
 
+            try:
+                from apps.rewards.referral_discount_service import ReferralDiscountService
+                ReferralDiscountService.recalculate_for_referee(package.client)
+            except Exception as ref_exc:
+                logger.warning("Referral discount recalculation failed for package %s: %s", package.id, ref_exc)
+
     @staticmethod
     def handle_invoice_payment_succeeded(invoice) -> None:
         """
@@ -576,8 +582,14 @@ class StripePackageService:
             try:
                 package = Package.objects.select_related('package_type', 'client', 'tenant').get(stripe_subscription_id=subscription_id)
                 package.status = 'canceled'
-                package.save(update_fields=['status'])
+                package.cancelled_at = timezone.now()
+                package.save(update_fields=['status', 'cancelled_at'])
                 logger.info(f"Canceled Package {package.id}")
+                try:
+                    from apps.rewards.referral_discount_service import ReferralDiscountService
+                    ReferralDiscountService.recalculate_for_referee(package.client)
+                except Exception as ref_exc:
+                    logger.warning("Referral discount recalculation failed on cancel for package %s: %s", package.id, ref_exc)
                 try:
                     from apps.crm.services import CRMIntegrationService
                     CRMIntegrationService.dispatch_subscription_cancelled_event(package)

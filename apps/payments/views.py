@@ -2,6 +2,7 @@ import json
 import stripe
 from django.conf import settings
 from django.http import HttpResponse
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 import logging
@@ -1139,13 +1140,18 @@ class PackageCancelView(APIView):
 
     def post(self, request, package_id):
         user = request.user
-        if user.role != UserRole.CLIENT:
-            return Response({"error": "Only clients can cancel packages."}, status=status.HTTP_403_FORBIDDEN)
+        is_staff_actor = user.role in [
+            UserRole.GYM_OWNER, UserRole.GYM_MANAGER, UserRole.FRONT_DESK, UserRole.PLATFORM_ADMIN
+        ] or user.is_superuser
+        if user.role != UserRole.CLIENT and not is_staff_actor:
+            return Response({"error": "Not authorized to cancel packages."}, status=status.HTTP_403_FORBIDDEN)
 
         from apps.scheduling.models import Package
-        try:
-            package = Package.objects.get(id=package_id, client=user, tenant=user.tenant)
-        except Package.DoesNotExist:
+        qs = Package.all_objects.filter(id=package_id, tenant=user.tenant)
+        if not is_staff_actor:
+            qs = qs.filter(client=user)
+        package = qs.first()
+        if not package:
             return Response({"error": "Package not found."}, status=status.HTTP_404_NOT_FOUND)
 
         if package.status == 'canceled' or package.cancel_at_period_end:
@@ -1153,7 +1159,13 @@ class PackageCancelView(APIView):
 
         if not package.stripe_subscription_id:
             package.status = 'canceled'
-            package.save(update_fields=['status'])
+            package.cancelled_at = timezone.now()
+            package.save(update_fields=['status', 'cancelled_at'])
+            try:
+                from apps.rewards.referral_discount_service import ReferralDiscountService
+                ReferralDiscountService.recalculate_for_referee(package.client)
+            except Exception:
+                pass
             return Response({"detail": "Package has been canceled successfully."}, status=status.HTTP_200_OK)
 
         try:
@@ -1162,11 +1174,103 @@ class PackageCancelView(APIView):
                 cancel_at_period_end=True
             )
             package.cancel_at_period_end = True
-            package.save(update_fields=['cancel_at_period_end'])
+            package.cancelled_at = timezone.now()
+            package.save(update_fields=['cancel_at_period_end', 'cancelled_at'])
             return Response({"detail": "Subscription will be canceled at the end of the billing period."}, status=status.HTTP_200_OK)
         except Exception as e:
             logger.error(f"Error canceling subscription for package {package_id}: {str(e)}")
             return Response({"error": "Failed to cancel subscription."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class PackageFreezeView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, package_id):
+        user = request.user
+        if user.role not in [UserRole.GYM_OWNER, UserRole.GYM_MANAGER, UserRole.FRONT_DESK, UserRole.PLATFORM_ADMIN] and not user.is_superuser:
+            return Response({"error": "Only gym staff or owners can freeze memberships."}, status=status.HTTP_403_FORBIDDEN)
+
+        from apps.scheduling.models import Package
+        from django.utils.dateparse import parse_date
+        package = Package.all_objects.filter(id=package_id, tenant=user.tenant).first()
+        if not package:
+            return Response({"error": "Package not found."}, status=status.HTTP_404_NOT_FOUND)
+        if package.status == 'canceled':
+            return Response({"error": "Cannot freeze a canceled package."}, status=status.HTTP_400_BAD_REQUEST)
+        if package.status == 'frozen':
+            return Response({"error": "Package is already frozen."}, status=status.HTTP_400_BAD_REQUEST)
+
+        freeze_end_raw = request.data.get('freeze_end_date')
+        freeze_end_date = parse_date(str(freeze_end_raw)) if freeze_end_raw else None
+        freeze_reason = str(request.data.get('reason') or request.data.get('freeze_reason') or '').strip()
+
+        if package.stripe_subscription_id:
+            try:
+                pause_payload = {'behavior': 'void'}
+                if freeze_end_date:
+                    from datetime import datetime, time as dt_time, timezone as dt_tz
+                    resumes_at = int(datetime.combine(freeze_end_date, dt_time.min, tzinfo=dt_tz.utc).timestamp())
+                    pause_payload['resumes_at'] = resumes_at
+                stripe.Subscription.modify(package.stripe_subscription_id, pause_collection=pause_payload)
+            except Exception as e:
+                logger.warning(f"Stripe pause_collection failed for package {package_id}: {e}")
+
+        package.status = 'frozen'
+        package.frozen_at = timezone.now()
+        package.freeze_end_date = freeze_end_date
+        package.freeze_reason = freeze_reason
+        package.save(update_fields=['status', 'frozen_at', 'freeze_end_date', 'freeze_reason'])
+        try:
+            from apps.rewards.referral_discount_service import ReferralDiscountService
+            ReferralDiscountService.recalculate_for_referee(package.client)
+        except Exception:
+            pass
+        return Response({
+            "detail": "Membership frozen successfully.",
+            "package_id": str(package.id),
+            "status": package.status,
+            "frozen_at": package.frozen_at.isoformat(),
+            "freeze_end_date": package.freeze_end_date.isoformat() if package.freeze_end_date else None,
+            "freeze_reason": package.freeze_reason,
+        }, status=status.HTTP_200_OK)
+
+
+class PackageUnfreezeView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, package_id):
+        user = request.user
+        if user.role not in [UserRole.GYM_OWNER, UserRole.GYM_MANAGER, UserRole.FRONT_DESK, UserRole.PLATFORM_ADMIN] and not user.is_superuser:
+            return Response({"error": "Only gym staff or owners can unfreeze memberships."}, status=status.HTTP_403_FORBIDDEN)
+
+        from apps.scheduling.models import Package
+        package = Package.all_objects.filter(id=package_id, tenant=user.tenant).first()
+        if not package:
+            return Response({"error": "Package not found."}, status=status.HTTP_404_NOT_FOUND)
+        if package.status != 'frozen':
+            return Response({"error": "Package is not currently frozen."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if package.stripe_subscription_id:
+            try:
+                stripe.Subscription.modify(package.stripe_subscription_id, pause_collection='')
+            except Exception as e:
+                logger.warning(f"Stripe resume pause_collection failed for package {package_id}: {e}")
+
+        package.status = 'active'
+        package.frozen_at = None
+        package.freeze_end_date = None
+        package.freeze_reason = ''
+        package.save(update_fields=['status', 'frozen_at', 'freeze_end_date', 'freeze_reason'])
+        try:
+            from apps.rewards.referral_discount_service import ReferralDiscountService
+            ReferralDiscountService.recalculate_for_referee(package.client)
+        except Exception:
+            pass
+        return Response({
+            "detail": "Membership unfrozen successfully.",
+            "package_id": str(package.id),
+            "status": package.status,
+        }, status=status.HTTP_200_OK)
 
 
 class TenantFinanceSummaryAPIView(APIView):

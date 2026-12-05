@@ -15,6 +15,7 @@ from .modality_views import (
     PublicModalityDetailView,
     PublicModalityListView,
 )
+from .staff_attendance_views import StaffAttendanceViewSet
 
 router = DefaultRouter()
 router.register(r'locations', LocationViewSet, basename='location')
@@ -39,6 +40,7 @@ router.register(r'packages', PackageViewSet, basename='package')
 router.register(r'free-credits', FreeCreditGrantViewSet, basename='free-credit')
 router.register(r'staff-assignments', StaffAssignmentViewSet, basename='staff-assignment')
 router.register(r'facility-access', FacilityAccessViewSet, basename='facility-access')
+router.register(r'staff-attendance', StaffAttendanceViewSet, basename='staff-attendance')
 router.register(r'modalities', ModalityViewSet, basename='modality')
 
 urlpatterns = [
