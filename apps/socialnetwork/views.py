@@ -1355,7 +1355,8 @@ class PollAPIView(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         from apps.users.models import UserRole
-        qs = Poll.objects.all()
+        tenant = getattr(self.request, 'tenant', None) or (getattr(user, 'tenant', None) if user.is_authenticated else None)
+        qs = Poll.all_objects.filter(tenant=tenant) if tenant else Poll.objects.all()
         if user.is_authenticated:
             blocked_ids = UserBlock.get_blocked_user_ids_for(user)
             if blocked_ids:
@@ -1468,6 +1469,25 @@ class PollAPIView(viewsets.ModelViewSet):
             like.delete()
             return Response({'status': 'poll unliked'}, status=status.HTTP_200_OK)
         return format_error_response('not liked yet')
+
+    @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated])
+    def report(self, request, pk=None):
+        poll = self.get_object()
+        report_data = {'poll_id': str(poll.id), **request.data}
+        serializer = PostReportCreateSerializer(data=report_data, context={'request': request})
+        if not serializer.is_valid():
+            return format_error_response("Invalid report data", serializer.errors)
+
+        tenant = getattr(request.user, 'tenant', None) or getattr(poll, 'tenant', None)
+        report = PostReport.all_objects.create(
+            reporter=request.user,
+            reported_user=poll.user,
+            poll=poll,
+            reason=serializer.validated_data.get('reason', PostReport.ReportReason.OTHER),
+            description=serializer.validated_data.get('description', ''),
+            tenant=tenant,
+        )
+        return Response(PostReportSerializer(report, context={'request': request}).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'])
     def comment(self, request, pk=None):
@@ -2634,7 +2654,11 @@ class PostReportViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        qs = PostReport.objects.filter(reporter=self.request.user).select_related(
+        tenant = getattr(self.request, 'tenant', None) or getattr(self.request.user, 'tenant', None)
+        qs = PostReport.all_objects.filter(reporter=self.request.user)
+        if tenant:
+            qs = qs.filter(tenant=tenant)
+        qs = qs.select_related(
             'reporter__profile', 'reported_user__profile', 'post', 'poll'
         )
         status_param = self.request.query_params.get('status')
@@ -2670,7 +2694,7 @@ class PostReportViewSet(viewsets.ModelViewSet):
             return format_error_response("Target content not found.", status_code=status.HTTP_404_NOT_FOUND)
 
         tenant = getattr(request.user, 'tenant', None) or getattr(target, 'tenant', None)
-        report = PostReport.objects.create(
+        report = PostReport.all_objects.create(
             reporter=request.user,
             reported_user=target.user,
             post=post,
@@ -2724,7 +2748,9 @@ class AdminPostReportViewSet(viewsets.ModelViewSet):
                 'reporter__profile', 'reported_user__profile', 'post', 'poll', 'reviewed_by__profile', 'tenant'
             )
         else:
-            qs = PostReport.objects.select_related(
+            tenant = getattr(self.request, 'tenant', None) or getattr(user, 'tenant', None)
+            base_qs = PostReport.all_objects.filter(tenant=tenant) if tenant else PostReport.objects.all()
+            qs = base_qs.select_related(
                 'reporter__profile', 'reported_user__profile', 'post', 'poll', 'reviewed_by__profile', 'tenant'
             )
 
@@ -2765,13 +2791,23 @@ class AdminPostReportViewSet(viewsets.ModelViewSet):
 
     def update(self, request, *args, **kwargs):
         report = self.get_object()
+        prev_action = report.action_taken
         serializer = self.get_serializer(report, data=request.data, partial=True)
         if not serializer.is_valid():
             return format_error_response("Invalid update data", serializer.errors)
-        serializer.save(
+        updated_report = serializer.save(
             reviewed_by=request.user,
             reviewed_at=timezone.now()
         )
+        if (
+            updated_report.action_taken == PostReport.ReportAction.USER_WARNED
+            and prev_action != PostReport.ReportAction.USER_WARNED
+        ):
+            _notify_reported_user_warned(
+                updated_report,
+                admin_user=request.user,
+                admin_notes=request.data.get('admin_notes', ''),
+            )
         return Response(serializer.data)
 
     def destroy(self, request, *args, **kwargs):
@@ -2841,44 +2877,14 @@ class AdminPostReportViewSet(viewsets.ModelViewSet):
             report.status = PostReport.ReportStatus.DISMISSED
             report.action_taken = PostReport.ReportAction.DISMISSED
 
-        elif action_type == 'warn_user':
+        elif action_type in ['warn_user', 'user_warned']:
             report.status = PostReport.ReportStatus.RESOLVED
             report.action_taken = PostReport.ReportAction.USER_WARNED
-
-            # Generate and deliver warning notification to reported_user
-            if report.reported_user:
-                tenant = report.tenant or getattr(report.reported_user, 'tenant', None) or getattr(request.user, 'tenant', None)
-                if not tenant:
-                    from apps.core.tenants.models import Tenant
-                    tenant = Tenant.objects.first()
-
-                content_type = "poll" if (report.poll_id or (isinstance(report.post_snapshot, dict) and report.post_snapshot.get('type') == 'poll')) else "post"
-                reason_display = report.get_reason_display()
-                if admin_notes:
-                    warning_body = f"Your {content_type} was reviewed and found in violation of our community guidelines ({reason_display}). Note from admin: {admin_notes}"
-                else:
-                    warning_body = f"Your {content_type} was reviewed and found in violation of our community guidelines ({reason_display}). Please ensure your future posts adhere to community standards."
-
-                if tenant:
-                    from apps.notifications.events import UserWarningEvent
-                    from apps.notifications.services import NotificationService
-                    event = UserWarningEvent(
-                        tenant_id=tenant.id,
-                        recipient_id=report.reported_user.id,
-                        entity_id=report.id,
-                        context_data={
-                            'title': 'Community Guidelines Warning',
-                            'body': warning_body,
-                            'report_id': str(report.id),
-                            'content_type': content_type,
-                            'post_id': str(report.post_id) if report.post_id else None,
-                            'poll_id': str(report.poll_id) if report.poll_id else None,
-                            'reason': report.reason,
-                            'admin_notes': admin_notes,
-                            'idempotency_key': f"user_warning:{report.id}:{timezone.now().timestamp()}"
-                        }
-                    )
-                    NotificationService.handle_event(event)
+            _notify_reported_user_warned(
+                report,
+                admin_user=request.user,
+                admin_notes=admin_notes,
+            )
 
         elif action_type == 'block_user':
             if report.reported_user:
@@ -2893,6 +2899,65 @@ class AdminPostReportViewSet(viewsets.ModelViewSet):
 
         report.save()
         return Response(AdminPostReportSerializer(report, context={'request': request}).data, status=status.HTTP_200_OK)
+
+
+def _notify_reported_user_warned(report, *, admin_user, admin_notes=''):
+    recipient = (
+        report.reported_user
+        or (report.post.user if report.post_id and report.post else None)
+        or (report.poll.user if report.poll_id and report.poll else None)
+    )
+    if not recipient:
+        return None
+    tenant = report.tenant or getattr(recipient, 'tenant', None) or getattr(admin_user, 'tenant', None)
+    if not tenant:
+        from apps.core.tenants.models import Tenant
+        tenant = Tenant.objects.first()
+    if not tenant:
+        return None
+
+    content_type = (
+        'poll'
+        if (report.poll_id or (isinstance(report.post_snapshot, dict) and report.post_snapshot.get('type') == 'poll'))
+        else 'post'
+    )
+    reason_display = report.get_reason_display()
+    if admin_notes:
+        warning_body = (
+            f"Your {content_type} was reviewed and found in violation of our community guidelines "
+            f"({reason_display}). Note from admin: {admin_notes}"
+        )
+    else:
+        warning_body = (
+            f"Your {content_type} was reviewed and found in violation of our community guidelines "
+            f"({reason_display}). Please ensure your future posts adhere to community standards."
+        )
+
+    from apps.core.tenants.context import reset_current_tenant, set_current_tenant
+    from apps.notifications.events import UserWarningEvent
+    from apps.notifications.services import NotificationService
+
+    token = set_current_tenant(tenant)
+    try:
+        event = UserWarningEvent(
+            tenant_id=tenant.id,
+            recipient_id=recipient.id,
+            entity_id=report.id,
+            context_data={
+                'title': 'Community Guidelines Warning',
+                'body': warning_body,
+                'report_id': str(report.id),
+                'content_type': content_type,
+                'post_id': str(report.post_id) if report.post_id else None,
+                'poll_id': str(report.poll_id) if report.poll_id else None,
+                'reason': report.reason,
+                'admin_notes': admin_notes,
+                'idempotency_key': f"user_warning:{report.id}:{timezone.now().timestamp()}",
+            },
+        )
+        return NotificationService.handle_event(event)
+    finally:
+        reset_current_tenant(token)
 
 
 def _notify_reported_content_deleted(

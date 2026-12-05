@@ -755,7 +755,18 @@ class PostReportCreateSerializer(serializers.ModelSerializer):
         fields = ['post_id', 'poll_id', 'post', 'poll', 'reason', 'description']
 
     def to_internal_value(self, data):
-        ret = super().to_internal_value(data)
+        mutable = data.copy() if hasattr(data, 'copy') else dict(data)
+        if not mutable.get('poll_id'):
+            for alias in ('pollId', 'poll'):
+                if mutable.get(alias):
+                    mutable['poll_id'] = mutable.get(alias)
+                    break
+        if not mutable.get('post_id'):
+            for alias in ('postId', 'post', 'target_id', 'content_id'):
+                if mutable.get(alias):
+                    mutable['post_id'] = mutable.get(alias)
+                    break
+        ret = super().to_internal_value(mutable)
         if ret.get('poll') and not ret.get('poll_id'):
             ret['poll_id'] = ret['poll']
         if ret.get('post') and not ret.get('post_id'):
@@ -766,24 +777,33 @@ class PostReportCreateSerializer(serializers.ModelSerializer):
         post_id = attrs.get('post_id')
         poll_id = attrs.get('poll_id')
         request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
+        tenant = (
+            getattr(request, 'tenant', None)
+            or (getattr(user, 'tenant', None) if user and user.is_authenticated else None)
+        )
 
         if not post_id and not poll_id:
             raise serializers.ValidationError({
                 'post_id': "Either post_id or poll_id is required."
             })
 
+        post_qs = SocialPost.all_objects.filter(tenant=tenant) if tenant else SocialPost.all_objects.all()
+        poll_qs = Poll.all_objects.filter(tenant=tenant) if tenant else Poll.all_objects.all()
+        report_qs = PostReport.all_objects.filter(tenant=tenant) if tenant else PostReport.all_objects.all()
+
         resolved_post = None
         resolved_poll = None
 
         if poll_id:
-            resolved_poll = Poll.objects.filter(id=poll_id).first()
+            resolved_poll = poll_qs.filter(id=poll_id).first()
             if not resolved_poll:
                 raise serializers.ValidationError({'poll_id': "Poll does not exist."})
-            if request and request.user.is_authenticated and resolved_poll.user_id == request.user.id:
+            if user and user.is_authenticated and resolved_poll.user_id == user.id:
                 raise serializers.ValidationError({'poll_id': "You cannot report your own poll."})
-            if request and request.user.is_authenticated:
-                existing = PostReport.objects.filter(
-                    reporter=request.user,
+            if user and user.is_authenticated:
+                existing = report_qs.filter(
+                    reporter=user,
                     poll=resolved_poll,
                     status__in=[PostReport.ReportStatus.PENDING, PostReport.ReportStatus.UNDER_REVIEW]
                 ).first()
@@ -792,14 +812,13 @@ class PostReportCreateSerializer(serializers.ModelSerializer):
                         "You have already reported this poll. Your report is currently under review."
                     )
         elif post_id:
-            # Check if post_id references a SocialPost
-            resolved_post = SocialPost.objects.filter(id=post_id).first()
+            resolved_post = post_qs.filter(id=post_id).first()
             if resolved_post:
-                if request and request.user.is_authenticated and resolved_post.user_id == request.user.id:
+                if user and user.is_authenticated and resolved_post.user_id == user.id:
                     raise serializers.ValidationError({'post_id': "You cannot report your own post."})
-                if request and request.user.is_authenticated:
-                    existing = PostReport.objects.filter(
-                        reporter=request.user,
+                if user and user.is_authenticated:
+                    existing = report_qs.filter(
+                        reporter=user,
                         post=resolved_post,
                         status__in=[PostReport.ReportStatus.PENDING, PostReport.ReportStatus.UNDER_REVIEW]
                     ).first()
@@ -808,14 +827,13 @@ class PostReportCreateSerializer(serializers.ModelSerializer):
                             "You have already reported this post. Your report is currently under review."
                         )
             else:
-                # Check if it was a Poll ID passed in post_id
-                resolved_poll = Poll.objects.filter(id=post_id).first()
+                resolved_poll = poll_qs.filter(id=post_id).first()
                 if resolved_poll:
-                    if request and request.user.is_authenticated and resolved_poll.user_id == request.user.id:
+                    if user and user.is_authenticated and resolved_poll.user_id == user.id:
                         raise serializers.ValidationError({'post_id': "You cannot report your own poll."})
-                    if request and request.user.is_authenticated:
-                        existing = PostReport.objects.filter(
-                            reporter=request.user,
+                    if user and user.is_authenticated:
+                        existing = report_qs.filter(
+                            reporter=user,
                             poll=resolved_poll,
                             status__in=[PostReport.ReportStatus.PENDING, PostReport.ReportStatus.UNDER_REVIEW]
                         ).first()
@@ -824,7 +842,7 @@ class PostReportCreateSerializer(serializers.ModelSerializer):
                                 "You have already reported this poll. Your report is currently under review."
                             )
                 else:
-                    raise serializers.ValidationError({'post_id': "Post does not exist."})
+                    raise serializers.ValidationError({'post_id': "Post or poll does not exist."})
 
         attrs['resolved_post'] = resolved_post
         attrs['resolved_poll'] = resolved_poll
@@ -881,6 +899,7 @@ class AdminReportActionSerializer(serializers.Serializer):
         ('hide_poll', 'Hide Poll'),
         ('dismiss', 'Dismiss Report'),
         ('warn_user', 'Warn User'),
+        ('user_warned', 'Warn User'),
         ('block_user', 'Block User'),
     ])
     admin_notes = serializers.CharField(required=False, allow_blank=True, default='')
