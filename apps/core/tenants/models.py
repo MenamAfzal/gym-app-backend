@@ -581,3 +581,166 @@ class DataRetentionDeletionLog(UUIDMixin, TimestampMixin):
     def __str__(self):
         return f"DeletionLog {self.tenant.name} ({self.total_deleted} deleted)"
 
+
+def _generate_onboarding_reference_id() -> str:
+    import secrets
+    return f"FVX-{secrets.token_hex(4).upper()}"
+
+
+class ClientOnboardingSubmission(UUIDMixin, TimestampMixin):
+    """
+    Stores FitVerx Client Onboarding questionnaire submissions (all 9 sections / 46 questions).
+    Public no-auth CRUD: gym owners receive a short `reference_id` (e.g. FVX-8A3F9B2C) and UUID `id`
+    to retrieve or update their submission later, and Platform Admin can list/search by gym name.
+    """
+
+    class OnboardingStatus(models.TextChoices):
+        SUBMITTED = 'submitted', 'Submitted'
+        IN_REVIEW = 'in_review', 'In Review'
+        IN_PROGRESS = 'in_progress', 'In Progress'
+        COMPLETED = 'completed', 'Completed'
+
+    class ContactMethod(models.TextChoices):
+        WHATSAPP = 'whatsapp', 'WhatsApp'
+        EMAIL = 'email', 'Email'
+        PHONE_CALL = 'phone_call', 'Phone call'
+        OTHER = 'other', 'Other'
+
+    class YesNotYet(models.TextChoices):
+        YES = 'yes', 'Yes'
+        NOT_YET = 'not_yet', 'Not yet'
+
+    class YesNoNotSure(models.TextChoices):
+        YES = 'yes', 'Yes'
+        NO = 'no', 'No'
+        NOT_SURE = 'not_sure', 'Not sure'
+
+    class SocialAccountsChoice(models.TextChoices):
+        YES = 'yes', 'Yes'
+        NO = 'no', 'No'
+        ONLY_ONE = 'only_one', 'Only one of them'
+
+    class ThirdPartyAccountManagement(models.TextChoices):
+        SELF_MANAGED = 'self_managed', 'I will purchase and manage the accounts myself'
+        FITVERX_MANAGED = 'fitverx_managed', 'I want FitVerx to purchase and configure the accounts for me'
+
+    # Tracking & Admin
+    reference_id = models.CharField(
+        max_length=20,
+        unique=True,
+        db_index=True,
+        editable=False,
+        default=_generate_onboarding_reference_id,
+        help_text="Short reference ID given to the gym owner (e.g. FVX-8A3F9B2C)",
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=OnboardingStatus.choices,
+        default=OnboardingStatus.SUBMITTED,
+        db_index=True,
+    )
+    admin_notes = models.TextField(blank=True, default='')
+
+    # Section 1: Client and business information (Q1 - Q10)
+    full_name = models.CharField(max_length=255)
+    business_owner_name = models.CharField(max_length=255, blank=True, default='')
+    contact_number = models.CharField(max_length=50, blank=True, default='')
+    email = models.EmailField(db_index=True)
+    country = models.CharField(max_length=100, blank=True, default='')
+    business_name = models.CharField(max_length=255, db_index=True, help_text="Gym, company, or brand name")
+    business_type = models.CharField(max_length=255, blank=True, default='')
+    expected_clients_count = models.CharField(max_length=100, blank=True, default='')
+    preferred_contact_method = models.CharField(
+        max_length=30, choices=ContactMethod.choices, blank=True, default=''
+    )
+    preferred_contact_details = models.CharField(max_length=255, blank=True, default='')
+
+    # Section 2: Brand and app information (Q11 - Q18)
+    brand_name = models.CharField(max_length=255, blank=True, default='', db_index=True)
+    client_app_name = models.CharField(max_length=255, blank=True, default='')
+    staff_app_name = models.CharField(max_length=255, blank=True, default='')
+    has_existing_logo = models.BooleanField(null=True, blank=True)
+    logo_file = models.FileField(upload_to='onboarding_logos/%Y/%m/', null=True, blank=True)
+    logo_url = models.URLField(max_length=500, blank=True, default='')
+    has_preferred_brand_colors = models.BooleanField(null=True, blank=True)
+    primary_color = models.CharField(max_length=50, blank=True, default='')
+    secondary_color = models.CharField(max_length=50, blank=True, default='')
+    other_branding_preferences = models.TextField(blank=True, default='')
+
+    # Section 3: Dedicated email account for FitVerx (Q19 - Q21)
+    has_dedicated_email = models.CharField(max_length=20, choices=YesNotYet.choices, blank=True, default='')
+    dedicated_email_address = models.EmailField(blank=True, default='')
+    dedicated_email_ready_for_access = models.CharField(max_length=20, choices=YesNotYet.choices, blank=True, default='')
+
+    # Section 4: Website information (Q22 - Q28)
+    has_website = models.BooleanField(null=True, blank=True)
+    website_url = models.URLField(max_length=500, blank=True, default='')
+    has_website_source_code_access = models.CharField(max_length=20, choices=YesNoNotSure.choices, blank=True, default='')
+    wants_fitverx_to_build_website = models.BooleanField(null=True, blank=True)
+    desired_website_type = models.TextField(blank=True, default='')
+    example_websites_or_references = models.TextField(blank=True, default='')
+    desired_website_features = models.TextField(blank=True, default='')
+
+    # Section 5: App Store and Google Play publishing (Q29 - Q31)
+    has_apple_developer_account = models.BooleanField(null=True, blank=True)
+    has_google_play_console_account = models.BooleanField(null=True, blank=True)
+    wants_store_account_setup_help = models.BooleanField(null=True, blank=True)
+
+    # Section 6: Expected launch date (Q32 - Q34)
+    expected_launch_date = models.DateField(null=True, blank=True)
+    tied_event_or_campaign = models.TextField(blank=True, default='')
+    other_deadlines = models.TextField(blank=True, default='')
+
+    # Section 7: Marketing requirements (Q35 - Q43)
+    wants_marketing_services = models.BooleanField(null=True, blank=True)
+    wants_team_to_manage_marketing = models.BooleanField(null=True, blank=True)
+    marketing_channels = models.JSONField(default=list, blank=True)
+    marketing_other_channel = models.CharField(max_length=255, blank=True, default='')
+    has_fb_ig_business_accounts = models.CharField(
+        max_length=30, choices=SocialAccountsChoice.choices, blank=True, default=''
+    )
+    has_meta_business_manager = models.CharField(
+        max_length=20, choices=YesNoNotSure.choices, blank=True, default=''
+    )
+    has_existing_ad_account = models.BooleanField(null=True, blank=True)
+    existing_ad_account_details = models.CharField(max_length=255, blank=True, default='')
+    has_twilio_account = models.BooleanField(null=True, blank=True)
+    has_sendgrid_account = models.BooleanField(null=True, blank=True)
+    third_party_accounts_management = models.CharField(
+        max_length=30, choices=ThirdPartyAccountManagement.choices, blank=True, default=''
+    )
+
+    # Section 8: Additional requirements and notes (Q44 - Q46)
+    specific_features_or_integrations = models.TextField(blank=True, default='')
+    existing_systems_or_software = models.TextField(blank=True, default='')
+    additional_notes = models.TextField(blank=True, default='')
+
+    # Section 9: Confirmation
+    confirmation_accepted = models.BooleanField(default=False)
+    confirmed_by_name = models.CharField(max_length=255, blank=True, default='')
+    confirmed_business_name = models.CharField(max_length=255, blank=True, default='')
+    confirmed_date = models.DateField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['business_name'], name='onb_business_name_idx'),
+            models.Index(fields=['reference_id'], name='onb_reference_id_idx'),
+            models.Index(fields=['status', 'created_at'], name='onb_status_created_idx'),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self.reference_id:
+            for _ in range(10):
+                candidate = _generate_onboarding_reference_id()
+                if not ClientOnboardingSubmission.objects.filter(reference_id=candidate).exists():
+                    self.reference_id = candidate
+                    break
+        if not self.brand_name and self.business_name:
+            self.brand_name = self.business_name
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.reference_id} - {self.business_name}"
+
+

@@ -21,6 +21,7 @@ from django.conf.urls.static import static
 from apps.food_logger.views import AnalyzeFoodAPIView
 from apps.rewards.views import ReferralJoinLandingView
 from apps.core.tenants.affiliate_views import AffiliateJoinLandingView
+from apps.core.views.onboarding_views import ClientOnboardingSubmissionViewSet
 from apps.payments.checkout_dashboard_views import TenantWebsiteIntegrationDashboardView
 
 from apps.users.views import (
@@ -56,7 +57,11 @@ urlpatterns = [
         path('<uuid:pk>/reject/', StaffRegistrationRequestViewSet.as_view({'post': 'reject'}), name='top-staff-requests-reject'),
     ])),
 
-    path('api/v1/platform/', include('apps.core.urls')), 
+    path('api/v1/platform/', include('apps.core.urls')),
+    path('api/v1/onboarding/', include([
+        path('', ClientOnboardingSubmissionViewSet.as_view({'get': 'list', 'post': 'create'}), name='public-onboarding-list'),
+        path('<str:identifier>/', ClientOnboardingSubmissionViewSet.as_view({'get': 'retrieve', 'put': 'update', 'patch': 'partial_update', 'delete': 'destroy'}), name='public-onboarding-detail'),
+    ])), 
     path('api/v1/affiliates/', include('apps.core.tenants.affiliate_urls')),
     path('api/v1/users/', include('apps.users.urls')),
 

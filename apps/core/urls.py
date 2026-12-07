@@ -17,6 +17,7 @@ from apps.core.views.data_retention_views import (
     DataRetentionPreviewView,
     GymDataBackupViewSet,
 )
+from apps.core.views.onboarding_views import ClientOnboardingSubmissionViewSet
 
 router = DefaultRouter()
 router.register(r'tenants', PlatformTenantViewSet, basename='platform-tenants')
@@ -26,6 +27,7 @@ router.register(r'billing', BillingViewSet, basename='tenant-billing')
 router.register(r'referrals', PlatformReferralRewardViewSet, basename='platform-referral-rewards')
 router.register(r'affiliates', PlatformAffiliateViewSet, basename='platform-affiliates')
 router.register(r'backups', GymDataBackupViewSet, basename='gym-data-backups')
+router.register(r'onboarding', ClientOnboardingSubmissionViewSet, basename='client-onboarding')
 
 urlpatterns = [
 
