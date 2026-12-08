@@ -1025,13 +1025,18 @@ def refund_free_credit_grant(grant_id, credits: int) -> None:
         grant.save(update_fields=['credits_remaining', 'updated_at'])
 
 
-def find_entitled_package(*, client, category: str, required_credits: int = 1, location=None, lock: bool = True):
+def find_entitled_package(*, client, category: str, required_credits: int = 1, location=None, class_subtype=None, lock: bool = True):
     """
     Finds an active, non-expired Package (either a combined Membership with category allowance /
     unlimited access, OR a legacy single-category package) that covers `category` ('classes',
-    'appointments', or 'events') at `location`.
+    'appointments', or 'events') at `location` and optional `class_subtype`.
+
+    Subtype rules for classes:
+    - Subtype-specific package (class_subtype set) ONLY matches classes of that exact subtype.
+    - General class package / Membership (class_subtype=None) works for any class subtype.
+    - When both exist for a subtyped class, the matching subtype-specific package is used first.
     """
-    from django.db.models import Q
+    from django.db.models import Case, IntegerField, Q, Value, When
     from .models import Package, PackageType
 
     cat = (category or '').strip().lower()
@@ -1063,6 +1068,24 @@ def find_entitled_package(*, client, category: str, required_credits: int = 1, l
             **{f'{rem_field}__gte': required_credits},
         )
     )
-    return qs.filter(entitlement_q).order_by('expires_at').first()
+    qs = qs.filter(entitlement_q)
+
+    if cat in ('classes', 'sessions'):
+        subtype_id = getattr(class_subtype, 'id', class_subtype)
+        if subtype_id:
+            qs = qs.filter(
+                Q(package_type__class_subtype_id=subtype_id)
+                | Q(package_type__class_subtype__isnull=True)
+            ).annotate(
+                _subtype_priority=Case(
+                    When(package_type__class_subtype_id=subtype_id, then=Value(0)),
+                    default=Value(1),
+                    output_field=IntegerField(),
+                )
+            ).order_by('_subtype_priority', 'expires_at')
+            return qs.first()
+        qs = qs.filter(package_type__class_subtype__isnull=True)
+
+    return qs.order_by('expires_at').first()
 
 

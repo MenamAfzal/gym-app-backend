@@ -4,7 +4,7 @@ from rest_framework import serializers
 from django.db import transaction
 from django.db.models import Q
 from .models import (
-    Location, Room, SpotType, RoomLayout, Spot, StaffLocation, StaffAvailability, ClassTemplate,
+    Location, Room, SpotType, RoomLayout, Spot, StaffLocation, StaffAvailability, ClassSubtype, ClassTemplate,
     RecurrenceRule, ClassSession, Booking, Appointment, Waitlist,
     SubstituteRequest, PackageType, Package, PackageGrantSource, Payment, CancellationPolicy,
     StaffClientAssignment, FacilityAccessLog, ClientBookingPreference,
@@ -198,6 +198,10 @@ class StaffAvailabilitySerializer(serializers.ModelSerializer):
         data_copy = data.dict() if hasattr(data, 'dict') else (data.copy() if hasattr(data, 'copy') else dict(data))
         if 'location_id' in data_copy and 'location' not in data_copy:
             data_copy['location'] = data_copy.get('location_id')
+        for alias in ('class_subtype_id', 'subtype', 'subtype_id'):
+            if alias in data_copy and 'class_subtype' not in data_copy:
+                data_copy['class_subtype'] = data_copy.get(alias)
+                break
 
         if 'slot_duration_minutes' not in data_copy or data_copy.get('slot_duration_minutes') in (None, ''):
             for alias in (
@@ -272,15 +276,37 @@ class StaffAvailabilitySerializer(serializers.ModelSerializer):
 
 
 class ClassTemplateSerializer(serializers.ModelSerializer):
+    location = serializers.PrimaryKeyRelatedField(queryset=Location.all_objects.all())
     location_name = serializers.CharField(source='location.name', read_only=True)
+    class_subtype = serializers.PrimaryKeyRelatedField(
+        queryset=ClassSubtype.all_objects.all(), required=False, allow_null=True
+    )
+    class_subtype_name = serializers.CharField(source='class_subtype.name', read_only=True, default=None)
 
     class Meta:
         model = ClassTemplate
         fields = [
-            'id', 'location', 'location_name', 'name', 'description', 
+            'id', 'location', 'location_name', 'class_subtype', 'class_subtype_name',
+            'name', 'description',
             'duration_min', 'default_capacity', 'intensity', 'category', 'created_at'
         ]
-        read_only_fields = ['id', 'location_name', 'created_at']
+        read_only_fields = ['id', 'location_name', 'class_subtype_name', 'created_at']
+
+    def to_internal_value(self, data):
+        data_copy = data.dict() if hasattr(data, 'dict') else (data.copy() if hasattr(data, 'copy') else dict(data))
+        for alias in ('class_subtype_id', 'subtype', 'subtype_id'):
+            if alias in data_copy and 'class_subtype' not in data_copy:
+                data_copy['class_subtype'] = data_copy.get(alias)
+                break
+        return super().to_internal_value(data_copy)
+
+    def validate_class_subtype(self, value):
+        if value is not None:
+            request = self.context.get('request')
+            tenant = getattr(request, 'tenant', None) or getattr(getattr(request, 'user', None), 'tenant', None)
+            if tenant and value.tenant_id != tenant.id:
+                raise serializers.ValidationError("Selected class subtype does not belong to your gym.")
+        return value
 
 
 class RecurrenceRuleSerializer(serializers.ModelSerializer):
@@ -317,6 +343,8 @@ class ClassSessionSerializer(serializers.ModelSerializer):
     description = serializers.CharField(source='template.description', read_only=True, default='')
     duration_min = serializers.IntegerField(source='template.duration_min', read_only=True, default=0)
     category = serializers.CharField(source='template.category', read_only=True, default='')
+    class_subtype = serializers.UUIDField(source='template.class_subtype_id', read_only=True, default=None)
+    class_subtype_name = serializers.CharField(source='template.class_subtype.name', read_only=True, default=None)
     intensity = serializers.CharField(source='template.intensity', read_only=True, default='')
     location_id = serializers.UUIDField(source='template.location_id', read_only=True, default=None)
     location_name = serializers.CharField(source='template.location.name', read_only=True, default='')
@@ -342,7 +370,8 @@ class ClassSessionSerializer(serializers.ModelSerializer):
     class Meta:
         model = ClassSession
         fields = [
-            'id', 'template', 'template_name', 'description', 'duration_min', 'category', 'intensity',
+            'id', 'template', 'template_name', 'description', 'duration_min', 'category',
+            'class_subtype', 'class_subtype_name', 'intensity',
             'location_id', 'location_name', 'recurrence_rule', 'room', 'room_name',
             'layout', 'layout_name', 'layout_version', 'blocked_spots',
             'staff', 'staff_name', 'staff_email', 'staff_image',
@@ -352,7 +381,8 @@ class ClassSessionSerializer(serializers.ModelSerializer):
             'created_at'
         ]
         read_only_fields = [
-            'id', 'template_name', 'description', 'duration_min', 'category', 'intensity',
+            'id', 'template_name', 'description', 'duration_min', 'category',
+            'class_subtype', 'class_subtype_name', 'intensity',
             'location_id', 'location_name', 'room_name', 'layout_name', 'staff_name', 'staff_email', 'staff_image',
             'effective_credit_cost', 'is_full', 'booked_count', 'waitlist_count', 'bookings', 'user_booking_status', 'user_waitlist_id',
             'created_at'
@@ -580,6 +610,10 @@ class ClassSessionSerializer(serializers.ModelSerializer):
 class PackageTypeSerializer(serializers.ModelSerializer):
     location = serializers.PrimaryKeyRelatedField(queryset=Location.all_objects.all())
     location_name = serializers.CharField(source='location.name', read_only=True)
+    class_subtype = serializers.PrimaryKeyRelatedField(
+        queryset=ClassSubtype.all_objects.all(), required=False, allow_null=True
+    )
+    class_subtype_name = serializers.CharField(source='class_subtype.name', read_only=True, default=None)
     currency = serializers.CharField(source='tenant.currency', read_only=True)
     subscriber_count = serializers.SerializerMethodField()
     billing_period_display = serializers.CharField(read_only=True)
@@ -587,7 +621,9 @@ class PackageTypeSerializer(serializers.ModelSerializer):
     class Meta:
         model = PackageType
         fields = [
-            'id', 'location', 'location_name', 'service_type', 'name', 'description', 'credit_count',
+            'id', 'location', 'location_name', 'service_type',
+            'class_subtype', 'class_subtype_name',
+            'name', 'description', 'credit_count',
             'class_credits', 'appointment_credits', 'event_credits',
             'unlimited_classes', 'unlimited_appointments', 'unlimited_events',
             'price', 'currency', 'validity_days', 'billing_cycle',
@@ -597,7 +633,7 @@ class PackageTypeSerializer(serializers.ModelSerializer):
             'stripe_product_id', 'stripe_price_id', 'subscriber_count', 'created_at'
         ]
         read_only_fields = [
-            'id', 'location_name', 'billing_period_display',
+            'id', 'location_name', 'class_subtype_name', 'billing_period_display',
             'stripe_product_id', 'stripe_price_id', 'subscriber_count', 'created_at'
         ]
         extra_kwargs = {
@@ -633,6 +669,10 @@ class PackageTypeSerializer(serializers.ModelSerializer):
                 break
         if 'location_id' in data_copy and 'location' not in data_copy:
             data_copy['location'] = data_copy.get('location_id')
+        for alias in ('class_subtype_id', 'subtype', 'subtype_id'):
+            if alias in data_copy and 'class_subtype' not in data_copy:
+                data_copy['class_subtype'] = data_copy.get(alias)
+                break
 
         # Accept friendly aliases for custom_billing_interval ('days', 'weeks', 'months', 'years', or 'interval' / 'billing_interval')
         for alias in ('interval', 'billing_interval', 'custom_interval'):
@@ -660,6 +700,21 @@ class PackageTypeSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         service_type = attrs.get('service_type', getattr(self.instance, 'service_type', PackageType.ServiceType.CLASSES))
+        class_subtype = attrs.get('class_subtype', getattr(self.instance, 'class_subtype', None))
+        if class_subtype is not None:
+            request = self.context.get('request')
+            tenant = getattr(request, 'tenant', None) or getattr(getattr(request, 'user', None), 'tenant', None)
+            if tenant and class_subtype.tenant_id != tenant.id:
+                raise serializers.ValidationError({
+                    "class_subtype": "Selected class subtype does not belong to your gym."
+                })
+            if service_type not in (
+                PackageType.ServiceType.CLASSES,
+                PackageType.ServiceType.MEMBERSHIP,
+            ):
+                raise serializers.ValidationError({
+                    "class_subtype": "Class subtype can only be set on 'classes' packages or 'membership' plans."
+                })
         if service_type == PackageType.ServiceType.MEMBERSHIP:
             c_cr = attrs.get('class_credits', getattr(self.instance, 'class_credits', 0)) or 0
             a_cr = attrs.get('appointment_credits', getattr(self.instance, 'appointment_credits', 0)) or 0
@@ -731,6 +786,8 @@ class PackageSerializer(serializers.ModelSerializer):
     package_type = serializers.PrimaryKeyRelatedField(queryset=PackageType.all_objects.all())
     package_type_name = serializers.CharField(source='package_type.name', read_only=True)
     service_type = serializers.CharField(source='package_type.service_type', read_only=True)
+    class_subtype = serializers.UUIDField(source='package_type.class_subtype_id', read_only=True)
+    class_subtype_name = serializers.CharField(source='package_type.class_subtype.name', read_only=True, default=None)
     is_membership = serializers.BooleanField(read_only=True)
     unlimited_classes = serializers.BooleanField(source='package_type.unlimited_classes', read_only=True)
     unlimited_appointments = serializers.BooleanField(source='package_type.unlimited_appointments', read_only=True)
@@ -746,7 +803,7 @@ class PackageSerializer(serializers.ModelSerializer):
         model = Package
         fields = [
             'id', 'client', 'client_name', 'client_email', 'package_type',
-            'package_type_name', 'service_type', 'is_membership',
+            'package_type_name', 'service_type', 'class_subtype', 'class_subtype_name', 'is_membership',
             'credits_remaining', 'total_credits_allocated',
             'class_credits_remaining', 'total_class_credits_allocated', 'unlimited_classes',
             'appointment_credits_remaining', 'total_appointment_credits_allocated', 'unlimited_appointments',

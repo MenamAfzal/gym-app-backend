@@ -693,13 +693,16 @@ class ClassTemplateViewSet(viewsets.ModelViewSet):
     permission_classes = [IsOwnerOrManager]
 
     def get_queryset(self):
-        qs = ClassTemplate.objects.select_related('location')
+        qs = ClassTemplate.objects.select_related('location', 'class_subtype')
         user = getattr(self.request, 'user', None)
         if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
             from apps.users.permission_service import PermissionService
             manager_loc_ids = PermissionService.get_manager_location_ids(user)
             if manager_loc_ids is not None:
                 qs = qs.filter(location_id__in=manager_loc_ids)
+        class_subtype = self.request.query_params.get('class_subtype') or self.request.query_params.get('subtype')
+        if class_subtype:
+            qs = qs.filter(class_subtype_id=class_subtype)
         return qs
 
     def perform_create(self, serializer):
@@ -834,7 +837,7 @@ class ClassSessionViewSet(viewsets.ModelViewSet):
         ClassSession.auto_complete_past_sessions()
 
         qs = ClassSession.objects.select_related(
-            'template', 'template__location', 'room', 'staff', 'staff__profile'
+            'template', 'template__location', 'template__class_subtype', 'room', 'staff', 'staff__profile'
         ).prefetch_related(
             'bookings', 'bookings__client', 'bookings__client__profile', 'waitlists'
         )
@@ -854,6 +857,10 @@ class ClassSessionViewSet(viewsets.ModelViewSet):
         location = params.get('location') or params.get('locationId') or params.get('location_id')
         if location:
             qs = qs.filter(template__location_id=location)
+
+        class_subtype = params.get('class_subtype') or params.get('subtype')
+        if class_subtype:
+            qs = qs.filter(template__class_subtype_id=class_subtype)
 
         qs = _apply_date_range_filter(qs, params, field_name='start_at')
 
@@ -1607,11 +1614,13 @@ class BookingViewSet(viewsets.ModelViewSet):
         if not free_grant:
             from .services import find_entitled_package
             now = timezone.now()
+            session_subtype = getattr(session.template, 'class_subtype', None)
             package = find_entitled_package(
                 client=target_client,
                 category='classes',
                 required_credits=required_credits,
                 location=session.template.location,
+                class_subtype=session_subtype,
                 lock=True,
             )
 
@@ -1621,11 +1630,27 @@ class BookingViewSet(viewsets.ModelViewSet):
                     category='classes',
                     required_credits=required_credits,
                     location=None,
+                    class_subtype=session_subtype,
                     lock=False,
                 ) is not None
                 if has_other_location_class_pkg:
                     return Response(
                         {"detail": "Your purchased package or membership is not valid for this location."},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+                has_other_subtype_pkg = Package.all_objects.filter(
+                    client=target_client,
+                    status='active',
+                    credits_remaining__gte=required_credits,
+                    expires_at__gt=now,
+                    package_type__location=session.template.location,
+                    package_type__service_type=PackageType.ServiceType.CLASSES,
+                    package_type__class_subtype__isnull=False,
+                ).exists()
+                if has_other_subtype_pkg:
+                    subtype_label = f"'{session_subtype.name}' " if session_subtype else ""
+                    return Response(
+                        {"detail": f"Your purchased class package is for a different class subtype and is not valid for {subtype_label}classes."},
                         status=status.HTTP_400_BAD_REQUEST
                     )
                 has_other_service_pkg = Package.all_objects.filter(
@@ -2113,6 +2138,7 @@ class WaitlistViewSet(viewsets.ModelViewSet):
                     category='classes',
                     required_credits=required_credits,
                     location=session.template.location,
+                    class_subtype=getattr(session.template, 'class_subtype', None),
                     lock=True,
                 )
                 if not package:
@@ -2875,6 +2901,9 @@ class PackageTypeViewSet(viewsets.ModelViewSet):
         service_type = self.request.query_params.get('service_type')
         if service_type:
             qs = qs.filter(service_type=service_type)
+        class_subtype = self.request.query_params.get('class_subtype') or self.request.query_params.get('subtype')
+        if class_subtype:
+            qs = qs.filter(class_subtype_id=class_subtype)
         return qs
 
     @transaction.atomic
@@ -2978,6 +3007,9 @@ class PackageViewSet(viewsets.ModelViewSet):
         service_type = self.request.query_params.get('service_type')
         if service_type:
             qs = qs.filter(package_type__service_type=service_type)
+        class_subtype = self.request.query_params.get('class_subtype') or self.request.query_params.get('subtype')
+        if class_subtype:
+            qs = qs.filter(package_type__class_subtype_id=class_subtype)
         return qs
 
     @action(detail=False, methods=['get'], url_path='my-active-packages')

@@ -17,6 +17,7 @@ from .modality_views import (
 )
 from .staff_attendance_views import StaffAttendanceViewSet
 from .membership_views import MembershipPlanViewSet, ClientMembershipViewSet
+from .class_subtype_views import ClassSubtypeViewSet
 
 router = DefaultRouter()
 router.register(r'locations', LocationViewSet, basename='location')
@@ -26,6 +27,7 @@ router.register(r'layouts', RoomLayoutViewSet, basename='layout')
 router.register(r'staff-locations', StaffLocationViewSet, basename='staff-location')
 router.register(r'staff-availability', StaffAvailabilityViewSet, basename='staff-availability')
 router.register(r'class-templates', ClassTemplateViewSet, basename='class-template')
+router.register(r'class-subtypes', ClassSubtypeViewSet, basename='class-subtype')
 router.register(r'recurrence-rules', RecurrenceRuleViewSet, basename='recurrence-rule')
 router.register(r'sessions', ClassSessionViewSet, basename='session')
 router.register(r'events', ClassSessionViewSet, basename='event')

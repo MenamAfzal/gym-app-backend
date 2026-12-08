@@ -197,11 +197,45 @@ class StaffAvailability(UUIDMixin, TimestampMixin, TenantMixin):
         return f"{self.staff.email}{loc_str} - {self.weekday_or_date} ({self.start_time}-{self.end_time}) [{type_str}]"
 
 
+class ClassSubtype(UUIDMixin, TimestampMixin, TenantMixin):
+    """
+    Gym-defined subtype for Classes (e.g. Solo, Semi, Semi Private, Group).
+    Allows creating subtype-specific class packages and restricting bookings by subtype.
+    """
+    name = models.CharField(max_length=100)
+    slug = models.SlugField(max_length=120, blank=True)
+    description = models.TextField(blank=True, default='')
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['name']
+        constraints = [
+            models.UniqueConstraint(fields=['tenant', 'name'], name='unique_class_subtype_per_tenant')
+        ]
+
+    def save(self, *args, **kwargs):
+        self.name = (self.name or '').strip()
+        if self.name:
+            self.slug = slugify(self.name)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.name
+
+
 class ClassTemplate(UUIDMixin, TimestampMixin, TenantMixin):
     """
     Reusable definition of a class (does not appear on calendar directly).
     """
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name='class_templates')
+    class_subtype = models.ForeignKey(
+        ClassSubtype,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='class_templates',
+        help_text="Optional class subtype (e.g. Solo, Semi, Semi Private)"
+    )
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True)
     duration_min = models.PositiveIntegerField()
@@ -362,6 +396,14 @@ class PackageType(UUIDMixin, TimestampMixin, TenantMixin):
         choices=ServiceType.choices,
         default=ServiceType.CLASSES,
         db_index=True,
+    )
+    class_subtype = models.ForeignKey(
+        ClassSubtype,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='package_types',
+        help_text="Optional class subtype restriction (e.g. Solo, Semi Private). Leave empty to allow all class subtypes."
     )
     name = models.CharField(max_length=100)
     description = models.TextField(
