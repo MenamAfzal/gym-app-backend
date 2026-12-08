@@ -1024,3 +1024,45 @@ def refund_free_credit_grant(grant_id, credits: int) -> None:
         grant.credits_remaining += credits
         grant.save(update_fields=['credits_remaining', 'updated_at'])
 
+
+def find_entitled_package(*, client, category: str, required_credits: int = 1, location=None, lock: bool = True):
+    """
+    Finds an active, non-expired Package (either a combined Membership with category allowance /
+    unlimited access, OR a legacy single-category package) that covers `category` ('classes',
+    'appointments', or 'events') at `location`.
+    """
+    from django.db.models import Q
+    from .models import Package, PackageType
+
+    cat = (category or '').strip().lower()
+    cat_map = {
+        'classes': (PackageType.ServiceType.CLASSES, 'class_credits_remaining', 'package_type__unlimited_classes'),
+        'sessions': (PackageType.ServiceType.CLASSES, 'class_credits_remaining', 'package_type__unlimited_classes'),
+        'appointments': (PackageType.ServiceType.APPOINTMENTS, 'appointment_credits_remaining', 'package_type__unlimited_appointments'),
+        'events': (PackageType.ServiceType.EVENTS, 'event_credits_remaining', 'package_type__unlimited_events'),
+    }
+    svc_type, rem_field, unlim_lookup = cat_map[cat]
+
+    now = timezone.now()
+    qs = Package.all_objects.select_related('package_type')
+    if lock:
+        qs = qs.select_for_update()
+    qs = qs.filter(client=client, status='active', expires_at__gt=now)
+    if location is not None:
+        loc_id = getattr(location, 'id', location)
+        qs = qs.filter(package_type__location_id=loc_id)
+
+    entitlement_q = (
+        Q(package_type__service_type=svc_type, credits_remaining__gte=required_credits)
+        | Q(
+            package_type__service_type=PackageType.ServiceType.MEMBERSHIP,
+            **{unlim_lookup: True},
+        )
+        | Q(
+            package_type__service_type=PackageType.ServiceType.MEMBERSHIP,
+            **{f'{rem_field}__gte': required_credits},
+        )
+    )
+    return qs.filter(entitlement_q).order_by('expires_at').first()
+
+

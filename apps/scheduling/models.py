@@ -340,6 +340,7 @@ class PackageType(UUIDMixin, TimestampMixin, TenantMixin):
         CLASSES = 'classes', 'Classes'
         APPOINTMENTS = 'appointments', 'Appointments'
         EVENTS = 'events', 'Events'
+        MEMBERSHIP = 'membership', 'Membership'
 
     BILLING_CYCLE_CHOICES = [
         ('weekly', 'Weekly'),
@@ -368,7 +369,31 @@ class PackageType(UUIDMixin, TimestampMixin, TenantMixin):
         default="",
         help_text="Custom description of the package (benefits, terms, or details)"
     )
-    credit_count = models.PositiveIntegerField()
+    credit_count = models.PositiveIntegerField(default=0)
+    class_credits = models.PositiveIntegerField(
+        default=0,
+        help_text="Number of classes included per billing cycle (for Membership plans)"
+    )
+    appointment_credits = models.PositiveIntegerField(
+        default=0,
+        help_text="Number of appointments included per billing cycle (for Membership plans)"
+    )
+    event_credits = models.PositiveIntegerField(
+        default=0,
+        help_text="Number of events included per billing cycle (for Membership plans)"
+    )
+    unlimited_classes = models.BooleanField(
+        default=False,
+        help_text="Unlimited class bookings included in this membership"
+    )
+    unlimited_appointments = models.BooleanField(
+        default=False,
+        help_text="Unlimited appointment bookings included in this membership"
+    )
+    unlimited_events = models.BooleanField(
+        default=False,
+        help_text="Unlimited event enrollments included in this membership"
+    )
     price = models.DecimalField(max_digits=10, decimal_places=2)
     validity_days = models.PositiveIntegerField(help_text="Validity period in days after purchase")
     
@@ -456,7 +481,21 @@ class PackageType(UUIDMixin, TimestampMixin, TenantMixin):
             return f"Every {count} {interval}s"
         return cycle.title()
 
+    def save(self, *args, **kwargs):
+        if self.service_type == self.ServiceType.MEMBERSHIP:
+            self.credit_count = (
+                (self.class_credits or 0)
+                + (self.appointment_credits or 0)
+                + (self.event_credits or 0)
+            )
+        super().save(*args, **kwargs)
+
     def __str__(self):
+        if self.service_type == self.ServiceType.MEMBERSHIP:
+            c = "Unlimited" if self.unlimited_classes else str(self.class_credits)
+            a = "Unlimited" if self.unlimited_appointments else str(self.appointment_credits)
+            e = "Unlimited" if self.unlimited_events else str(self.event_credits)
+            return f"{self.name} (Classes: {c}, Appointments: {a}, Events: {e})"
         return f"{self.name} - {self.credit_count} credits"
 
 
@@ -481,7 +520,13 @@ class Package(UUIDMixin, TimestampMixin, TenantMixin):
 
     client = models.ForeignKey(User, on_delete=models.CASCADE, related_name='packages')
     package_type = models.ForeignKey(PackageType, on_delete=models.PROTECT, related_name='purchased_packages')
-    credits_remaining = models.PositiveIntegerField()
+    credits_remaining = models.PositiveIntegerField(default=0)
+    class_credits_remaining = models.PositiveIntegerField(default=0)
+    appointment_credits_remaining = models.PositiveIntegerField(default=0)
+    event_credits_remaining = models.PositiveIntegerField(default=0)
+    total_class_credits_allocated = models.PositiveIntegerField(default=0)
+    total_appointment_credits_allocated = models.PositiveIntegerField(default=0)
+    total_event_credits_allocated = models.PositiveIntegerField(default=0)
     purchased_at = models.DateTimeField(auto_now_add=True)
     expires_at = models.DateTimeField()
     
@@ -538,10 +583,126 @@ class Package(UUIDMixin, TimestampMixin, TenantMixin):
             models.Index(fields=['tenant', 'status', 'expires_at'], name='sched_pkg_tenant_exp_idx'),
         ]
 
+    @property
+    def is_membership(self) -> bool:
+        return bool(self.package_type_id and self.package_type.service_type == PackageType.ServiceType.MEMBERSHIP)
+
+    def _entitlement_fields(self, category: str):
+        cat = (category or '').strip().lower()
+        mapping = {
+            'classes': ('class_credits_remaining', 'unlimited_classes'),
+            'class': ('class_credits_remaining', 'unlimited_classes'),
+            'sessions': ('class_credits_remaining', 'unlimited_classes'),
+            'appointments': ('appointment_credits_remaining', 'unlimited_appointments'),
+            'appointment': ('appointment_credits_remaining', 'unlimited_appointments'),
+            'events': ('event_credits_remaining', 'unlimited_events'),
+            'event': ('event_credits_remaining', 'unlimited_events'),
+        }
+        return mapping.get(cat, ('credits_remaining', None))
+
+    def has_entitlement(self, category: str, required: int = 1) -> bool:
+        if self.status != 'active':
+            return False
+        if self.is_membership:
+            rem_field, unlim_field = self._entitlement_fields(category)
+            if unlim_field and getattr(self.package_type, unlim_field, False):
+                return True
+            return getattr(self, rem_field, 0) >= required
+        return self.credits_remaining >= required
+
+    def deduct_entitlement(self, category: str, amount: int = 1, save: bool = True) -> None:
+        if self.is_membership:
+            rem_field, unlim_field = self._entitlement_fields(category)
+            if unlim_field and getattr(self.package_type, unlim_field, False):
+                return
+            current = getattr(self, rem_field, 0)
+            setattr(self, rem_field, max(0, current - amount))
+            self.credits_remaining = (
+                (self.class_credits_remaining or 0)
+                + (self.appointment_credits_remaining or 0)
+                + (self.event_credits_remaining or 0)
+            )
+            if save:
+                self.save(update_fields=[rem_field, 'credits_remaining'])
+            return
+        self.credits_remaining = max(0, (self.credits_remaining or 0) - amount)
+        if save:
+            self.save(update_fields=['credits_remaining'])
+
+    def refund_entitlement(self, category: str, amount: int = 1, save: bool = True) -> None:
+        if self.is_membership:
+            rem_field, unlim_field = self._entitlement_fields(category)
+            if unlim_field and getattr(self.package_type, unlim_field, False):
+                return
+            current = getattr(self, rem_field, 0)
+            setattr(self, rem_field, current + amount)
+            self.credits_remaining = (
+                (self.class_credits_remaining or 0)
+                + (self.appointment_credits_remaining or 0)
+                + (self.event_credits_remaining or 0)
+            )
+            if save:
+                self.save(update_fields=[rem_field, 'credits_remaining'])
+            return
+        self.credits_remaining = (self.credits_remaining or 0) + amount
+        if save:
+            self.save(update_fields=['credits_remaining'])
+
+    def refill_entitlements(self) -> list:
+        """Refills all credit allowances from package_type (used on recurring billing renewals)."""
+        if self.is_membership:
+            self.class_credits_remaining = self.package_type.class_credits or 0
+            self.appointment_credits_remaining = self.package_type.appointment_credits or 0
+            self.event_credits_remaining = self.package_type.event_credits or 0
+            self.total_class_credits_allocated = self.class_credits_remaining
+            self.total_appointment_credits_allocated = self.appointment_credits_remaining
+            self.total_event_credits_allocated = self.event_credits_remaining
+            self.credits_remaining = (
+                self.class_credits_remaining
+                + self.appointment_credits_remaining
+                + self.event_credits_remaining
+            )
+            self.total_credits_allocated = self.credits_remaining
+            return [
+                'class_credits_remaining',
+                'appointment_credits_remaining',
+                'event_credits_remaining',
+                'total_class_credits_allocated',
+                'total_appointment_credits_allocated',
+                'total_event_credits_allocated',
+                'credits_remaining',
+                'total_credits_allocated',
+            ]
+        self.credits_remaining = self.package_type.credit_count
+        self.total_credits_allocated = self.package_type.credit_count
+        return ['credits_remaining', 'total_credits_allocated']
+
     def save(self, *args, **kwargs):
+        is_new = self._state.adding
         if self.price is None and self.package_type_id:
             self.price = self.package_type.price
-        if self.total_credits_allocated is None:
+        if is_new and self.package_type_id and self.package_type.service_type == PackageType.ServiceType.MEMBERSHIP:
+            if (
+                self.class_credits_remaining == 0
+                and self.appointment_credits_remaining == 0
+                and self.event_credits_remaining == 0
+            ):
+                self.class_credits_remaining = self.package_type.class_credits or 0
+                self.appointment_credits_remaining = self.package_type.appointment_credits or 0
+                self.event_credits_remaining = self.package_type.event_credits or 0
+            if self.total_class_credits_allocated == 0:
+                self.total_class_credits_allocated = self.class_credits_remaining
+            if self.total_appointment_credits_allocated == 0:
+                self.total_appointment_credits_allocated = self.appointment_credits_remaining
+            if self.total_event_credits_allocated == 0:
+                self.total_event_credits_allocated = self.event_credits_remaining
+            self.credits_remaining = (
+                (self.class_credits_remaining or 0)
+                + (self.appointment_credits_remaining or 0)
+                + (self.event_credits_remaining or 0)
+            )
+            self.total_credits_allocated = self.credits_remaining
+        elif self.total_credits_allocated is None:
             if self.credits_remaining is not None:
                 self.total_credits_allocated = self.credits_remaining
             elif self.package_type_id and hasattr(self.package_type, 'credit_count'):
@@ -551,9 +712,16 @@ class Package(UUIDMixin, TimestampMixin, TenantMixin):
     def __str__(self):
         return f"{self.package_type.name} for {self.client.email} ({self.credits_remaining} left)"
 
-
     def is_valid_for_date(self, target_date):
         target_d = target_date.date() if hasattr(target_date, 'date') else target_date
+        if self.is_membership:
+            has_any_access = (
+                self.package_type.unlimited_classes
+                or self.package_type.unlimited_appointments
+                or self.package_type.unlimited_events
+                or self.credits_remaining > 0
+            )
+            return has_any_access and self.expires_at.date() >= target_d
         return (
             self.credits_remaining > 0 and
             self.expires_at.date() >= target_d

@@ -578,6 +578,7 @@ class ClassSessionSerializer(serializers.ModelSerializer):
 
 
 class PackageTypeSerializer(serializers.ModelSerializer):
+    location = serializers.PrimaryKeyRelatedField(queryset=Location.all_objects.all())
     location_name = serializers.CharField(source='location.name', read_only=True)
     currency = serializers.CharField(source='tenant.currency', read_only=True)
     subscriber_count = serializers.SerializerMethodField()
@@ -586,7 +587,9 @@ class PackageTypeSerializer(serializers.ModelSerializer):
     class Meta:
         model = PackageType
         fields = [
-            'id', 'location', 'location_name', 'service_type', 'name', 'description', 'credit_count', 
+            'id', 'location', 'location_name', 'service_type', 'name', 'description', 'credit_count',
+            'class_credits', 'appointment_credits', 'event_credits',
+            'unlimited_classes', 'unlimited_appointments', 'unlimited_events',
             'price', 'currency', 'validity_days', 'billing_cycle',
             'custom_billing_interval', 'custom_billing_interval_count',
             'billing_period_display', 'is_active',
@@ -597,19 +600,40 @@ class PackageTypeSerializer(serializers.ModelSerializer):
             'id', 'location_name', 'billing_period_display',
             'stripe_product_id', 'stripe_price_id', 'subscriber_count', 'created_at'
         ]
+        extra_kwargs = {
+            'credit_count': {'required': False},
+        }
 
     def to_internal_value(self, data):
-        data_copy = data.copy() if hasattr(data, 'copy') else dict(data)
+        data_copy = data.dict() if hasattr(data, 'dict') else (data.copy() if hasattr(data, 'copy') else dict(data))
         raw_service_type = data_copy.get('service_type')
         if isinstance(raw_service_type, str):
             svc_map = {
                 'class': 'classes', 'classes': 'classes', 'session': 'classes', 'sessions': 'classes',
                 'appointment': 'appointments', 'appointments': 'appointments',
                 'event': 'events', 'events': 'events',
+                'membership': 'membership', 'memberships': 'membership',
             }
             mapped_svc = svc_map.get(raw_service_type.strip().lower())
             if mapped_svc:
                 data_copy['service_type'] = mapped_svc
+
+        # Friendly aliases for multi-entitlement Membership allowances
+        for alias in ('classes_included', 'classes_count', 'num_classes', 'max_classes'):
+            if alias in data_copy and 'class_credits' not in data_copy:
+                data_copy['class_credits'] = data_copy.get(alias)
+                break
+        for alias in ('appointments_included', 'appointments_count', 'num_appointments', 'max_appointments'):
+            if alias in data_copy and 'appointment_credits' not in data_copy:
+                data_copy['appointment_credits'] = data_copy.get(alias)
+                break
+        for alias in ('events_included', 'events_count', 'num_events', 'max_events'):
+            if alias in data_copy and 'event_credits' not in data_copy:
+                data_copy['event_credits'] = data_copy.get(alias)
+                break
+        if 'location_id' in data_copy and 'location' not in data_copy:
+            data_copy['location'] = data_copy.get('location_id')
+
         # Accept friendly aliases for custom_billing_interval ('days', 'weeks', 'months', 'years', or 'interval' / 'billing_interval')
         for alias in ('interval', 'billing_interval', 'custom_interval'):
             if alias in data_copy and not data_copy.get('custom_billing_interval'):
@@ -635,6 +659,24 @@ class PackageTypeSerializer(serializers.ModelSerializer):
         return super().to_internal_value(data_copy)
 
     def validate(self, attrs):
+        service_type = attrs.get('service_type', getattr(self.instance, 'service_type', PackageType.ServiceType.CLASSES))
+        if service_type == PackageType.ServiceType.MEMBERSHIP:
+            c_cr = attrs.get('class_credits', getattr(self.instance, 'class_credits', 0)) or 0
+            a_cr = attrs.get('appointment_credits', getattr(self.instance, 'appointment_credits', 0)) or 0
+            e_cr = attrs.get('event_credits', getattr(self.instance, 'event_credits', 0)) or 0
+            u_c = attrs.get('unlimited_classes', getattr(self.instance, 'unlimited_classes', False))
+            u_a = attrs.get('unlimited_appointments', getattr(self.instance, 'unlimited_appointments', False))
+            u_e = attrs.get('unlimited_events', getattr(self.instance, 'unlimited_events', False))
+            if not any([c_cr > 0, a_cr > 0, e_cr > 0, u_c, u_a, u_e]):
+                raise serializers.ValidationError(
+                    "A membership must include at least one class, appointment, or event allowance (or unlimited access)."
+                )
+            attrs['credit_count'] = c_cr + a_cr + e_cr
+        else:
+            credit_count = attrs.get('credit_count', getattr(self.instance, 'credit_count', None))
+            if credit_count is None or credit_count <= 0:
+                raise serializers.ValidationError({"credit_count": "Credit count must be a positive integer."})
+
         billing_cycle = attrs.get('billing_cycle', getattr(self.instance, 'billing_cycle', 'monthly'))
         custom_interval = attrs.get('custom_billing_interval', getattr(self.instance, 'custom_billing_interval', None))
         custom_count = attrs.get('custom_billing_interval_count', getattr(self.instance, 'custom_billing_interval_count', 1))
@@ -686,8 +728,14 @@ class PackageTypeSerializer(serializers.ModelSerializer):
 
 
 class PackageSerializer(serializers.ModelSerializer):
+    package_type = serializers.PrimaryKeyRelatedField(queryset=PackageType.all_objects.all())
     package_type_name = serializers.CharField(source='package_type.name', read_only=True)
     service_type = serializers.CharField(source='package_type.service_type', read_only=True)
+    is_membership = serializers.BooleanField(read_only=True)
+    unlimited_classes = serializers.BooleanField(source='package_type.unlimited_classes', read_only=True)
+    unlimited_appointments = serializers.BooleanField(source='package_type.unlimited_appointments', read_only=True)
+    unlimited_events = serializers.BooleanField(source='package_type.unlimited_events', read_only=True)
+    entitlements = serializers.SerializerMethodField()
     client_name = serializers.CharField(source='client.profile.nickname', read_only=True)
     client_email = serializers.CharField(source='client.email', read_only=True)
     location = LocationSerializer(source='package_type.location', read_only=True)
@@ -697,20 +745,57 @@ class PackageSerializer(serializers.ModelSerializer):
     class Meta:
         model = Package
         fields = [
-            'id', 'client', 'client_name', 'client_email', 'package_type', 
-            'package_type_name', 'service_type', 'credits_remaining', 'total_credits_allocated', 'purchased_at', 'expires_at', 'created_at',
+            'id', 'client', 'client_name', 'client_email', 'package_type',
+            'package_type_name', 'service_type', 'is_membership',
+            'credits_remaining', 'total_credits_allocated',
+            'class_credits_remaining', 'total_class_credits_allocated', 'unlimited_classes',
+            'appointment_credits_remaining', 'total_appointment_credits_allocated', 'unlimited_appointments',
+            'event_credits_remaining', 'total_event_credits_allocated', 'unlimited_events',
+            'entitlements',
+            'purchased_at', 'expires_at', 'created_at',
             'location', 'status', 'cancel_at_period_end', 'is_canceled',
             'grant_source', 'is_complimentary', 'assigned_by', 'assigned_by_email', 'price'
         ]
         read_only_fields = [
-            'id', 'client_name', 'client_email', 'package_type_name', 'service_type', 'created_at',
-            'location', 'is_canceled', 'grant_source', 'is_complimentary', 'assigned_by', 'assigned_by_email',
-            'total_credits_allocated'
+            'id', 'client_name', 'client_email', 'package_type_name', 'service_type', 'is_membership',
+            'unlimited_classes', 'unlimited_appointments', 'unlimited_events', 'entitlements',
+            'created_at', 'location', 'is_canceled', 'grant_source', 'is_complimentary',
+            'assigned_by', 'assigned_by_email', 'total_credits_allocated',
+            'total_class_credits_allocated', 'total_appointment_credits_allocated', 'total_event_credits_allocated',
         ]
         extra_kwargs = {
             'credits_remaining': {'required': False},
+            'class_credits_remaining': {'required': False},
+            'appointment_credits_remaining': {'required': False},
+            'event_credits_remaining': {'required': False},
             'expires_at': {'required': False},
             'price': {'required': False}
+        }
+
+    def get_entitlements(self, obj):
+        if obj.is_membership:
+            return {
+                'classes': {
+                    'unlimited': bool(obj.package_type.unlimited_classes),
+                    'remaining': None if obj.package_type.unlimited_classes else obj.class_credits_remaining,
+                    'total_allocated': None if obj.package_type.unlimited_classes else obj.total_class_credits_allocated,
+                },
+                'appointments': {
+                    'unlimited': bool(obj.package_type.unlimited_appointments),
+                    'remaining': None if obj.package_type.unlimited_appointments else obj.appointment_credits_remaining,
+                    'total_allocated': None if obj.package_type.unlimited_appointments else obj.total_appointment_credits_allocated,
+                },
+                'events': {
+                    'unlimited': bool(obj.package_type.unlimited_events),
+                    'remaining': None if obj.package_type.unlimited_events else obj.event_credits_remaining,
+                    'total_allocated': None if obj.package_type.unlimited_events else obj.total_event_credits_allocated,
+                },
+            }
+        svc = obj.package_type.service_type
+        return {
+            'classes': {'unlimited': False, 'remaining': obj.credits_remaining if svc == 'classes' else 0, 'total_allocated': obj.total_credits_allocated if svc == 'classes' else 0},
+            'appointments': {'unlimited': False, 'remaining': obj.credits_remaining if svc == 'appointments' else 0, 'total_allocated': obj.total_credits_allocated if svc == 'appointments' else 0},
+            'events': {'unlimited': False, 'remaining': obj.credits_remaining if svc == 'events' else 0, 'total_allocated': obj.total_credits_allocated if svc == 'events' else 0},
         }
 
     def get_is_canceled(self, obj):
@@ -751,11 +836,17 @@ class PackageSerializer(serializers.ModelSerializer):
             if not package_type.is_active:
                 raise serializers.ValidationError({"package_type": "This package type is inactive."})
 
-            # Anti-Fraud 4: Strict finite credit limit (no unlimited / 0 / negative / excessive credits)
-            if package_type.credit_count <= 0:
+            # Anti-Fraud 4: Strict credit limit check (allow unlimited flags for memberships)
+            is_membership = package_type.service_type == PackageType.ServiceType.MEMBERSHIP
+            has_unlimited = is_membership and (
+                package_type.unlimited_classes
+                or package_type.unlimited_appointments
+                or package_type.unlimited_events
+            )
+            if not has_unlimited and package_type.credit_count <= 0:
                 raise serializers.ValidationError({"package_type": "Package type must have a positive credit count."})
 
-            if credits_remaining is not None:
+            if not is_membership and credits_remaining is not None:
                 if credits_remaining <= 0:
                     raise serializers.ValidationError({"credits_remaining": "Credits remaining must be greater than zero."})
                 if credits_remaining > package_type.credit_count:

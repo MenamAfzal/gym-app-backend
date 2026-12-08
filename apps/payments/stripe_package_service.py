@@ -461,12 +461,11 @@ class StripePackageService:
                 base_date = package.expires_at if package.expires_at and package.expires_at > now else now
                 new_expires_at = base_date + timedelta(days=pkg_type.validity_days)
  
-            package.credits_remaining = pkg_type.credit_count
-            package.total_credits_allocated = pkg_type.credit_count
+            refill_fields = package.refill_entitlements()
             package.expires_at = new_expires_at
             package.status = 'active'
-            package.save(update_fields=['credits_remaining', 'total_credits_allocated', 'expires_at', 'status'])
-            logger.info(f"Renewed Package {package.id} for client {package.client_id}: +{pkg_type.credit_count} credits, expires_at={new_expires_at}")
+            package.save(update_fields=list(dict.fromkeys(refill_fields + ['expires_at', 'status'])))
+            logger.info(f"Renewed Package {package.id} for client {package.client_id}: expires_at={new_expires_at}")
  
             amount_paid = invoice.get('amount_paid', 0)
             currency_code = (invoice.get('currency') or getattr(package.tenant, 'currency', 'usd') or 'usd').lower()
@@ -551,10 +550,8 @@ class StripePackageService:
                         package.expires_at = new_expires_at
                         update_fields.append('expires_at')
                         if package.package_type:
-                            package.credits_remaining = package.package_type.credit_count
-                            package.total_credits_allocated = package.package_type.credit_count
-                            update_fields.extend(['credits_remaining', 'total_credits_allocated'])
-                            logger.info(f"Safeguard renewal: Extended Package {package.id} to {new_expires_at} with {package.package_type.credit_count} credits")
+                            update_fields.extend(package.refill_entitlements())
+                            logger.info(f"Safeguard renewal: Extended Package {package.id} to {new_expires_at}")
 
                 package.save(update_fields=update_fields)
                 logger.info(f"Updated Package {package.id} status to {package.status}")

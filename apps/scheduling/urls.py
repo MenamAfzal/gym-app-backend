@@ -16,6 +16,7 @@ from .modality_views import (
     PublicModalityListView,
 )
 from .staff_attendance_views import StaffAttendanceViewSet
+from .membership_views import MembershipPlanViewSet, ClientMembershipViewSet
 
 router = DefaultRouter()
 router.register(r'locations', LocationViewSet, basename='location')
@@ -37,6 +38,8 @@ router.register(r'waitlist', WaitlistViewSet, basename='waitlist')
 router.register(r'substitute-requests', SubstituteRequestViewSet, basename='substitute-request')
 router.register(r'package-types', PackageTypeViewSet, basename='package-type')
 router.register(r'packages', PackageViewSet, basename='package')
+router.register(r'memberships', MembershipPlanViewSet, basename='membership-plan')
+router.register(r'client-memberships', ClientMembershipViewSet, basename='client-membership')
 router.register(r'free-credits', FreeCreditGrantViewSet, basename='free-credit')
 router.register(r'staff-assignments', StaffAssignmentViewSet, basename='staff-assignment')
 router.register(r'facility-access', FacilityAccessViewSet, basename='facility-access')

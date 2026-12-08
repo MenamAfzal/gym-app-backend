@@ -1605,27 +1605,27 @@ class BookingViewSet(viewsets.ModelViewSet):
         )
         package = None
         if not free_grant:
+            from .services import find_entitled_package
             now = timezone.now()
-            package = Package.all_objects.select_for_update().filter(
+            package = find_entitled_package(
                 client=target_client,
-                status='active',
-                credits_remaining__gte=required_credits,
-                expires_at__gt=now,
-                package_type__location=session.template.location,
-                package_type__service_type=PackageType.ServiceType.CLASSES,
-            ).order_by('expires_at').first()
+                category='classes',
+                required_credits=required_credits,
+                location=session.template.location,
+                lock=True,
+            )
 
             if not package:
-                has_other_location_class_pkg = Package.all_objects.filter(
+                has_other_location_class_pkg = find_entitled_package(
                     client=target_client,
-                    status='active',
-                    credits_remaining__gte=required_credits,
-                    expires_at__gt=now,
-                    package_type__service_type=PackageType.ServiceType.CLASSES,
-                ).exists()
+                    category='classes',
+                    required_credits=required_credits,
+                    location=None,
+                    lock=False,
+                ) is not None
                 if has_other_location_class_pkg:
                     return Response(
-                        {"detail": "Your purchased package is not valid for this location."},
+                        {"detail": "Your purchased package or membership is not valid for this location."},
                         status=status.HTTP_400_BAD_REQUEST
                     )
                 has_other_service_pkg = Package.all_objects.filter(
@@ -1636,16 +1636,15 @@ class BookingViewSet(viewsets.ModelViewSet):
                 ).exists()
                 if has_other_service_pkg:
                     return Response(
-                        {"detail": "Your purchased package is not valid for classes. Please purchase a classes package."},
+                        {"detail": "Your purchased package or membership has no remaining class credits. Please purchase a classes package or membership."},
                         status=status.HTTP_400_BAD_REQUEST
                     )
                 return Response(
-                    {"detail": f"Insufficient credits or no active classes package found. Booking a session requires {required_credits} credit(s)."},
+                    {"detail": f"Insufficient credits or no active classes package/membership found. Booking a session requires {required_credits} credit(s)."},
                     status=status.HTTP_402_PAYMENT_REQUIRED
                 )
 
-            package.credits_remaining -= required_credits
-            package.save()
+            package.deduct_entitlement('classes', required_credits)
 
         is_guest = serializer.validated_data.get('is_guest', False)
 
@@ -1808,10 +1807,9 @@ class BookingViewSet(viewsets.ModelViewSet):
             if booking.free_credit_grant_id:
                 refund_free_credit_grant(booking.free_credit_grant_id, booking.credits_used)
             elif booking.credit_source:
-                pkg = Package.objects.select_for_update().filter(id=booking.credit_source.id).first()
+                pkg = Package.all_objects.select_for_update().select_related('package_type').filter(id=booking.credit_source.id).first()
                 if pkg:
-                    pkg.credits_remaining += booking.credits_used
-                    pkg.save()
+                    pkg.refund_entitlement('classes', booking.credits_used)
 
         from .tasks import process_waitlist_promotion_job, notify_session_booking_activity
         process_waitlist_promotion_job.delay(str(session.id))
@@ -2109,21 +2107,20 @@ class WaitlistViewSet(viewsets.ModelViewSet):
                 location=session.template.location,
             )
             if not free_grant:
-                package = Package.all_objects.select_for_update().filter(
+                from .services import find_entitled_package
+                package = find_entitled_package(
                     client=target_client,
-                    status='active',
-                    credits_remaining__gte=required_credits,
-                    expires_at__gt=timezone.now(),
-                    package_type__location=session.template.location,
-                    package_type__service_type=PackageType.ServiceType.CLASSES,
-                ).order_by('expires_at').first()
+                    category='classes',
+                    required_credits=required_credits,
+                    location=session.template.location,
+                    lock=True,
+                )
                 if not package:
                     return Response(
-                        {"detail": f"Insufficient credits or no active classes package found. Requires {required_credits} credit(s)."},
+                        {"detail": f"Insufficient credits or no active classes package/membership found. Requires {required_credits} credit(s)."},
                         status=status.HTTP_402_PAYMENT_REQUIRED,
                     )
-                package.credits_remaining -= required_credits
-                package.save(update_fields=['credits_remaining'])
+                package.deduct_entitlement('classes', required_credits)
 
         if existing_booking:
             existing_booking.status = 'booked'
@@ -2580,27 +2577,27 @@ class AppointmentViewSet(viewsets.ModelViewSet):
         )
         package = None
         if not free_grant:
+            from .services import find_entitled_package
             now = timezone.now()
-            package = Package.all_objects.select_for_update().filter(
+            package = find_entitled_package(
                 client=target_client,
-                status='active',
-                credits_remaining__gte=required_credits,
-                expires_at__gt=now,
-                package_type__location=location,
-                package_type__service_type=PackageType.ServiceType.APPOINTMENTS,
-            ).order_by('expires_at').first()
+                category='appointments',
+                required_credits=required_credits,
+                location=location,
+                lock=True,
+            )
 
             if not package:
-                has_other_location_appt_pkg = Package.all_objects.filter(
+                has_other_location_appt_pkg = find_entitled_package(
                     client=target_client,
-                    status='active',
-                    credits_remaining__gte=required_credits,
-                    expires_at__gt=now,
-                    package_type__service_type=PackageType.ServiceType.APPOINTMENTS,
-                ).exists()
+                    category='appointments',
+                    required_credits=required_credits,
+                    location=None,
+                    lock=False,
+                ) is not None
                 if has_other_location_appt_pkg:
                     return Response(
-                        {"detail": "Your purchased package is not valid for this location."},
+                        {"detail": "Your purchased package or membership is not valid for this location."},
                         status=status.HTTP_400_BAD_REQUEST
                     )
                 has_other_service_pkg = Package.all_objects.filter(
@@ -2611,16 +2608,15 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                 ).exists()
                 if has_other_service_pkg:
                     return Response(
-                        {"detail": "Your purchased package is not valid for appointments. Please purchase an appointments package."},
+                        {"detail": "Your purchased package or membership has no remaining appointment credits. Please purchase an appointments package or membership."},
                         status=status.HTTP_400_BAD_REQUEST
                     )
                 return Response(
-                    {"detail": f"Insufficient credits or no active appointments package found. Booking an appointment requires {required_credits} credit(s)."},
+                    {"detail": f"Insufficient credits or no active appointments package/membership found. Booking an appointment requires {required_credits} credit(s)."},
                     status=status.HTTP_402_PAYMENT_REQUIRED
                 )
 
-            package.credits_remaining -= required_credits
-            package.save()
+            package.deduct_entitlement('appointments', required_credits)
 
         appointment = Appointment.objects.create(
             tenant=appt_tenant,
@@ -2665,10 +2661,9 @@ class AppointmentViewSet(viewsets.ModelViewSet):
             if appointment.free_credit_grant_id:
                 refund_free_credit_grant(appointment.free_credit_grant_id, appointment.credits_used)
             elif appointment.credit_source:
-                pkg = Package.all_objects.select_for_update().filter(id=appointment.credit_source.id).first()
+                pkg = Package.all_objects.select_for_update().select_related('package_type').filter(id=appointment.credit_source.id).first()
                 if pkg:
-                    pkg.credits_remaining += appointment.credits_used
-                    pkg.save()
+                    pkg.refund_entitlement('appointments', appointment.credits_used)
 
         from .tasks import notify_appointment_cancelled
         notify_appointment_cancelled(appointment, is_early_cancel=is_early_cancel)
