@@ -184,6 +184,11 @@ class StaffAvailability(UUIDMixin, TimestampMixin, TenantMixin):
     weekday_or_date = models.CharField(max_length=50, help_text="Day of week (e.g. 'monday') or YYYY-MM-DD string")
     start_time = models.TimeField()
     end_time = models.TimeField()
+    slot_duration_minutes = models.PositiveIntegerField(
+        default=60,
+        validators=[MinValueValidator(5)],
+        help_text="Dynamic appointment slot duration in minutes (e.g. 15, 30, 45, 60)"
+    )
     is_blackout = models.BooleanField(default=False)
 
     def __str__(self):

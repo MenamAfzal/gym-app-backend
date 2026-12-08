@@ -510,7 +510,11 @@ class StaffAvailabilityViewSet(viewsets.ModelViewSet):
         return [IsAuthenticated()]
 
     def get_queryset(self):
-        qs = StaffAvailability.objects.select_related('staff', 'staff__profile', 'location')
+        tenant = getattr(self.request, 'tenant', None) or getattr(self.request.user, 'tenant', None)
+        if tenant:
+            qs = StaffAvailability.all_objects.filter(tenant=tenant).select_related('staff', 'staff__profile', 'location')
+        else:
+            qs = StaffAvailability.objects.select_related('staff', 'staff__profile', 'location')
         user = getattr(self.request, 'user', None)
         if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
             manager_loc_ids = PermissionService.get_manager_location_ids(user)
@@ -2358,21 +2362,31 @@ class AppointmentViewSet(viewsets.ModelViewSet):
         raw_duration = (
             request.query_params.get('duration_min')
             or request.query_params.get('slot_minutes')
+            or request.query_params.get('slot_duration_minutes')
+            or request.query_params.get('slot_duration')
             or request.query_params.get('duration')
         )
-        try:
-            slot_minutes = int(raw_duration) if raw_duration else 60
-            if slot_minutes <= 0:
-                slot_minutes = 60
-        except (ValueError, TypeError):
-            slot_minutes = 60
-        
+        override_slot_minutes = None
+        if raw_duration is not None and str(raw_duration).strip() != '':
+            try:
+                parsed_dur = int(raw_duration)
+                if parsed_dur > 0:
+                    override_slot_minutes = parsed_dur
+            except (ValueError, TypeError):
+                override_slot_minutes = None
+
+        tenant = getattr(request, 'tenant', None) or getattr(request.user, 'tenant', None) or getattr(provider, 'tenant', None)
+
         # Calculate availability for the next 7 days
         today = timezone.now().date()
         slots = []
 
-        availabilities_qs = StaffAvailability.objects.filter(staff=provider, is_blackout=False).select_related('location')
-        blackouts_qs = StaffAvailability.objects.filter(staff=provider, is_blackout=True)
+        if tenant:
+            availabilities_qs = StaffAvailability.all_objects.filter(tenant=tenant, staff=provider, is_blackout=False).select_related('location')
+            blackouts_qs = StaffAvailability.all_objects.filter(tenant=tenant, staff=provider, is_blackout=True)
+        else:
+            availabilities_qs = StaffAvailability.objects.filter(staff=provider, is_blackout=False).select_related('location')
+            blackouts_qs = StaffAvailability.objects.filter(staff=provider, is_blackout=True)
         if location_id:
             availabilities_qs = availabilities_qs.filter(Q(location_id=location_id) | Q(location__isnull=True))
             blackouts_qs = blackouts_qs.filter(Q(location_id=location_id) | Q(location__isnull=True))
@@ -2384,7 +2398,7 @@ class AppointmentViewSet(viewsets.ModelViewSet):
             get_tenant_staff_cooldown_delta,
         )
         cooldown_delta, _ = get_tenant_staff_cooldown_delta(
-            tenant=getattr(request, 'tenant', None) or getattr(provider, 'tenant', None),
+            tenant=tenant,
             staff=provider,
         )
 
@@ -2420,7 +2434,8 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                 if window_delta.total_seconds() <= 0:
                     continue
 
-                step_delta = timedelta(minutes=slot_minutes)
+                effective_slot_minutes = override_slot_minutes or getattr(avail, 'slot_duration_minutes', None) or 60
+                step_delta = timedelta(minutes=effective_slot_minutes)
                 if window_delta < step_delta:
                     step_delta = window_delta
 
@@ -2439,23 +2454,28 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                         buffered_start = slot_start - cooldown_delta
                         buffered_end = slot_end + cooldown_delta
 
-                        overlap_appt = Appointment.objects.filter(
+                        appt_mgr = Appointment.all_objects.filter(tenant=tenant) if tenant else Appointment.objects
+                        sess_mgr = ClassSession.all_objects.filter(tenant=tenant) if tenant else ClassSession.objects
+
+                        overlap_appt = appt_mgr.filter(
                             provider=provider,
                             start_at__lt=buffered_end,
                             end_at__gt=buffered_start,
                         ).exclude(status='cancelled').exists()
 
-                        overlap_session = ClassSession.objects.filter(
+                        overlap_session = sess_mgr.filter(
                             staff=provider,
                             start_at__lt=buffered_end,
                             end_at__gt=buffered_start,
                         ).exclude(status='cancelled').exists()
 
                         if not overlap_appt and not overlap_session:
+                            dur_min = int(step_delta.total_seconds() // 60)
                             slots.append({
                                 "start_at": slot_start,
                                 "end_at": slot_end,
-                                "duration_min": int(step_delta.total_seconds() // 60),
+                                "duration_min": dur_min,
+                                "slot_duration_minutes": dur_min,
                                 "location": str(avail.location_id) if avail.location_id else None,
                                 "location_name": avail.location.name if avail.location_id else None,
                             })

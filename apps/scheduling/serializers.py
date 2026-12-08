@@ -175,24 +175,66 @@ class StaffLocationSerializer(serializers.ModelSerializer):
 class StaffAvailabilitySerializer(serializers.ModelSerializer):
     staff_name = serializers.CharField(source='staff.profile.nickname', read_only=True)
     location_name = serializers.CharField(source='location.name', read_only=True)
+    location = serializers.PrimaryKeyRelatedField(
+        queryset=Location.all_objects.all(), required=False, allow_null=True
+    )
 
     class Meta:
         model = StaffAvailability
         fields = [
             'id', 'staff', 'staff_name', 'location', 'location_name',
-            'weekday_or_date', 'start_time', 'end_time', 'is_blackout', 'created_at'
+            'weekday_or_date', 'start_time', 'end_time',
+            'slot_duration_minutes', 'is_blackout', 'created_at'
         ]
         read_only_fields = ['id', 'staff_name', 'location_name', 'created_at']
         extra_kwargs = {
             'staff': {'required': False},
-            'location': {'required': False, 'allow_null': True}
+            'location': {'required': False, 'allow_null': True},
+            'slot_duration_minutes': {'required': False},
         }
 
     def to_internal_value(self, data):
-        data_copy = data.copy() if hasattr(data, 'copy') else dict(data)
+        import re
+        data_copy = data.dict() if hasattr(data, 'dict') else (data.copy() if hasattr(data, 'copy') else dict(data))
         if 'location_id' in data_copy and 'location' not in data_copy:
             data_copy['location'] = data_copy.get('location_id')
+
+        if 'slot_duration_minutes' not in data_copy or data_copy.get('slot_duration_minutes') in (None, ''):
+            for alias in (
+                'slot_duration',
+                'duration_min',
+                'duration_minutes',
+                'slot_minutes',
+                'time_slot',
+                'time_slot_minutes',
+                'interval_minutes',
+                'slotDuration',
+                'slotDurationMinutes',
+                'durationMin',
+                'duration',
+            ):
+                if alias in data_copy and data_copy.get(alias) not in (None, ''):
+                    data_copy['slot_duration_minutes'] = data_copy.get(alias)
+                    break
+
+        if 'slot_duration_minutes' in data_copy and isinstance(data_copy['slot_duration_minutes'], str):
+            raw_str = data_copy['slot_duration_minutes'].strip()
+            match = re.match(r'^(\d+)', raw_str)
+            if match:
+                data_copy['slot_duration_minutes'] = int(match.group(1))
+
         return super().to_internal_value(data_copy)
+
+    def to_representation(self, instance):
+        rep = super().to_representation(instance)
+        rep['slot_duration'] = rep['slot_duration_minutes']
+        rep['duration_min'] = rep['slot_duration_minutes']
+        return rep
+
+    def validate_slot_duration_minutes(self, value):
+        if value is not None and (value < 5 or value > 480):
+            raise serializers.ValidationError("Slot duration must be between 5 and 480 minutes.")
+        return value
 
     def validate_weekday_or_date(self, value):
         if value is None:
