@@ -31,8 +31,49 @@ def _normalize_unit_aliases(data_dict: dict) -> dict:
     return data_dict
 
 
+def _serialize_referred_by_user(user):
+    """
+    Returns full referring user details dict for a client, or None if not referred.
+    Checks UserProfile.referred_by first, with fallback to completed ClientReferral.
+    """
+    if not user:
+        return None
+    referrer = None
+    prof = getattr(user, 'profile', None)
+    if prof and getattr(prof, 'referred_by_id', None):
+        referrer = prof.referred_by
+    if referrer is None:
+        try:
+            from apps.rewards.models import ClientReferral, ReferralStatus
+            ref_row = (
+                ClientReferral.all_objects.filter(referee=user, status=ReferralStatus.COMPLETED)
+                .select_related('referrer', 'referrer__profile')
+                .first()
+            )
+            if ref_row and ref_row.referrer:
+                referrer = ref_row.referrer
+        except Exception:
+            referrer = None
+    if not referrer:
+        return None
+    r_prof = getattr(referrer, 'profile', None)
+    first_name = (getattr(r_prof, 'first_name', '') if r_prof else '') or referrer.first_name or ''
+    last_name = (getattr(r_prof, 'last_name', '') if r_prof else '') or referrer.last_name or ''
+    full_name = f"{first_name} {last_name}".strip() or referrer.email
+    return {
+        "id": str(referrer.id),
+        "email": referrer.email,
+        "first_name": first_name,
+        "last_name": last_name,
+        "full_name": full_name,
+        "nickname": getattr(r_prof, 'nickname', '') if r_prof else '',
+        "referral_code": getattr(r_prof, 'referral_code', None) if r_prof else None,
+    }
+
+
 class UserProfileSerializer(serializers.ModelSerializer):
     """Serializer for user profile data with all extended fields."""
+    referred_by_details = serializers.SerializerMethodField()
     
     class Meta:
         model = UserProfile
@@ -47,15 +88,34 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'emergency_contact_name', 'emergency_contact_phone',
             'is_available_for_scheduling',
             # Referral, PAR-Q & Staff Payroll
-            'referral_code', 'referred_by',
+            'referral_code', 'referred_by', 'referred_by_details',
             'parq_completed', 'parq_completed_at', 'parq_notes',
             'hourly_rate',
         ]
-        read_only_fields = ['id', 'created_at', 'referral_code']
+        read_only_fields = ['id', 'created_at', 'referral_code', 'referred_by_details']
+
+    def get_referred_by_details(self, obj):
+        return _serialize_referred_by_user(getattr(obj, 'user', None))
 
     def to_internal_value(self, data):
-        data_copy = data.copy() if hasattr(data, 'copy') else dict(data)
+        import uuid as _uuid
+        data_copy = data.dict() if hasattr(data, 'dict') else (data.copy() if hasattr(data, 'copy') else dict(data))
         _normalize_unit_aliases(data_copy)
+
+        # Normalize referral aliases: referred_by, referrer_id, referring_member_id -> referred_by_id or referral_code
+        for alias in ('referred_by', 'referrer_id', 'referring_member_id'):
+            raw_ref = data_copy.get(alias)
+            if raw_ref not in (None, ''):
+                raw_str = str(raw_ref).strip()
+                try:
+                    _uuid.UUID(raw_str)
+                    if not data_copy.get('referred_by_id'):
+                        data_copy['referred_by_id'] = raw_str
+                except (ValueError, TypeError):
+                    if not data_copy.get('referral_code'):
+                        data_copy['referral_code'] = raw_str
+                break
+
         return super().to_internal_value(data_copy)
 
     def to_representation(self, instance):
@@ -100,8 +160,8 @@ class CreateUserSerializer(serializers.Serializer):
     All profile fields are optional for backward compatibility.
     """
     email = serializers.EmailField()
-    password = serializers.CharField(write_only=True, min_length=8)
-    role = serializers.ChoiceField(choices=UserRole.choices)
+    password = serializers.CharField(write_only=True, min_length=8, required=False, allow_blank=True)
+    role = serializers.ChoiceField(choices=UserRole.choices, required=False, default=UserRole.CLIENT)
     tenant_id = serializers.UUIDField(required=False)
     
     # Location Assignment (Mandatory for Gym Managers)
@@ -150,8 +210,24 @@ class CreateUserSerializer(serializers.Serializer):
     package_type_id = serializers.UUIDField(required=False, allow_null=True)
 
     def to_internal_value(self, data):
-        data_copy = data.copy() if hasattr(data, 'copy') else dict(data)
+        import uuid as _uuid
+        data_copy = data.dict() if hasattr(data, 'dict') else (data.copy() if hasattr(data, 'copy') else dict(data))
         _normalize_unit_aliases(data_copy)
+
+        # Normalize referral aliases: referred_by, referrer_id, referring_member_id -> referred_by_id or referral_code
+        for alias in ('referred_by', 'referrer_id', 'referring_member_id'):
+            raw_ref = data_copy.get(alias)
+            if raw_ref not in (None, ''):
+                raw_str = str(raw_ref).strip()
+                try:
+                    _uuid.UUID(raw_str)
+                    if not data_copy.get('referred_by_id'):
+                        data_copy['referred_by_id'] = raw_str
+                except (ValueError, TypeError):
+                    if not data_copy.get('referral_code'):
+                        data_copy['referral_code'] = raw_str
+                break
+
         return super().to_internal_value(data_copy)
 
     def validate(self, attrs):
@@ -346,8 +422,8 @@ class RegistrationInitSerializer(serializers.Serializer):
     All profile fields are optional for flexible registration flows.
     """
     email = serializers.EmailField()
-    password = serializers.CharField(write_only=True, min_length=8)
-    role = serializers.ChoiceField(choices=UserRole.choices)
+    password = serializers.CharField(write_only=True, min_length=8, required=False, allow_blank=True)
+    role = serializers.ChoiceField(choices=UserRole.choices, required=False, default=UserRole.CLIENT)
     
     tenant_id = serializers.UUIDField(required=False)
     platform_name = serializers.CharField(required=False, allow_blank=True, default='')
@@ -396,8 +472,24 @@ class RegistrationInitSerializer(serializers.Serializer):
     package_type_id = serializers.UUIDField(required=False, allow_null=True)
 
     def to_internal_value(self, data):
-        data_copy = data.copy() if hasattr(data, 'copy') else dict(data)
+        import uuid as _uuid
+        data_copy = data.dict() if hasattr(data, 'dict') else (data.copy() if hasattr(data, 'copy') else dict(data))
         _normalize_unit_aliases(data_copy)
+
+        # Normalize referral aliases: referred_by, referrer_id, referring_member_id -> referred_by_id or referral_code
+        for alias in ('referred_by', 'referrer_id', 'referring_member_id'):
+            raw_ref = data_copy.get(alias)
+            if raw_ref not in (None, ''):
+                raw_str = str(raw_ref).strip()
+                try:
+                    _uuid.UUID(raw_str)
+                    if not data_copy.get('referred_by_id'):
+                        data_copy['referred_by_id'] = raw_str
+                except (ValueError, TypeError):
+                    if not data_copy.get('referral_code'):
+                        data_copy['referral_code'] = raw_str
+                break
+
         return super().to_internal_value(data_copy)
 
     def validate_email(self, value):
@@ -475,15 +567,19 @@ class ChangePasswordSerializer(serializers.Serializer):
 class UserSerializer(serializers.ModelSerializer):
     profile = UserProfileSerializer(required=False)
     assigned_locations = serializers.SerializerMethodField()
+    referred_by = serializers.SerializerMethodField()
 
     class Meta:
         model = User
         fields = [
             'id', 'email', 'role', 'profile', 'assigned_locations',
             'date_joined', 'last_login', 'is_active',
-            'lifecycle_status', 'lead_source', 'tags',
+            'lifecycle_status', 'lead_source', 'tags', 'referred_by',
         ]
-        read_only_fields = ['id', 'email', 'role', 'assigned_locations', 'date_joined', 'last_login', 'is_active']
+        read_only_fields = ['id', 'email', 'role', 'assigned_locations', 'date_joined', 'last_login', 'is_active', 'referred_by']
+
+    def get_referred_by(self, obj):
+        return _serialize_referred_by_user(obj)
 
     def get_assigned_locations(self, obj):
         if not hasattr(obj, 'staff_locations'):
@@ -581,6 +677,7 @@ class ForgotPasswordVerifySerializer(serializers.Serializer):
 
 class ClientDetailedSchedulingSerializer(serializers.ModelSerializer):
     profile = UserProfileSerializer(read_only=True)
+    referred_by = serializers.SerializerMethodField()
     last_seen = serializers.SerializerMethodField()
     membership_status = serializers.SerializerMethodField()
     stats = serializers.SerializerMethodField()
@@ -597,13 +694,16 @@ class ClientDetailedSchedulingSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = [
-            'id', 'email', 'role', 'profile', 'date_joined', 'last_login', 'is_active',
+            'id', 'email', 'role', 'profile', 'referred_by', 'date_joined', 'last_login', 'is_active',
             'lifecycle_status', 'lead_source', 'tags', 'last_seen', 'membership_status',
             'stats', 'next_class_session', 'previous_class_session',
             'next_appointment', 'previous_appointment', 'packages',
             'bookings', 'appointments', 'facility_access_logs', 'waitlists'
         ]
         read_only_fields = fields
+
+    def get_referred_by(self, obj):
+        return _serialize_referred_by_user(obj)
 
     def get_last_seen(self, obj):
         timestamps = []

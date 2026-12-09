@@ -442,6 +442,109 @@ class AuthService:
         msg.send(fail_silently=False)
 
     @staticmethod
+    def build_password_setup_link(user: User, request=None) -> tuple:
+        """
+        Generates a single-use, time-limited password setup link using Django's
+        default_token_generator (automatically invalidated once password is set).
+        Returns (uid, token, setup_url).
+        """
+        from django.contrib.auth.tokens import default_token_generator
+        from django.utils.encoding import force_bytes
+        from django.utils.http import urlsafe_base64_encode
+
+        uid = urlsafe_base64_encode(force_bytes(str(user.pk)))
+        token = default_token_generator.make_token(user)
+
+        custom_frontend_url = getattr(settings, 'PASSWORD_SETUP_URL', None)
+        if custom_frontend_url:
+            sep = '&' if '?' in custom_frontend_url else '?'
+            setup_url = f"{custom_frontend_url.rstrip('/')}{sep}uid={uid}&token={token}"
+        elif request is not None:
+            setup_url = request.build_absolute_uri(f"/api/v1/users/auth/setup-password/?uid={uid}&token={token}")
+        else:
+            base = (
+                getattr(settings, 'BACKEND_BASE_URL', None)
+                or getattr(settings, 'SITE_URL', None)
+                or 'https://api.fitverx.com'
+            ).rstrip('/')
+            setup_url = f"{base}/api/v1/users/auth/setup-password/?uid={uid}&token={token}"
+
+        return uid, token, setup_url
+
+    @classmethod
+    def send_password_setup_email(cls, user: User, request=None, platform_name: str = None) -> str:
+        """
+        Sends an account activation email containing a direct clickable password setup link
+        so newly created clients can set their password directly in the browser.
+        Returns the generated setup URL.
+        """
+        _, _, setup_url = cls.build_password_setup_link(user, request=request)
+        tenant_name = getattr(getattr(user, 'tenant', None), 'name', None)
+        resolved_platform = platform_name or tenant_name or getattr(settings, 'PLATFORM_NAME', 'FitVerx')
+        prof = getattr(user, 'profile', None)
+        display_name = (
+            getattr(prof, 'first_name', '') or user.first_name or user.email.split('@')[0]
+        )
+
+        subject = f"Set Up Your {resolved_platform} Password"
+        html_message = f"""
+        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; padding: 28px; color: #111827;">
+          <h2 style="margin: 0 0 12px; color: #111827;">Welcome to {resolved_platform}, {display_name}!</h2>
+          <p style="line-height: 1.6; color: #374151;">
+            Your member account has been created. Click the button below to set your password and activate your account so you can log in to the Client App:
+          </p>
+          <p style="margin: 28px 0; text-align: center;">
+            <a href="{setup_url}" style="display: inline-block; background-color: #2563eb; color: #ffffff; text-decoration: none; font-weight: 600; padding: 14px 28px; border-radius: 8px;">
+              Set Your Password
+            </a>
+          </p>
+          <p style="font-size: 13px; color: #6b7280; word-break: break-all;">
+            If the button doesn't work, copy and paste this link into your browser:<br/>
+            <a href="{setup_url}" style="color: #2563eb;">{setup_url}</a>
+          </p>
+          <p style="font-size: 12px; color: #9ca3af; margin-top: 24px;">
+            After setting your password, open the Client App and sign in with <strong>{user.email}</strong> and your new password.
+          </p>
+        </div>
+        """
+        msg = EmailMultiAlternatives(subject, strip_tags(html_message), settings.DEFAULT_FROM_EMAIL, [user.email])
+        msg.attach_alternative(html_message, "text/html")
+        msg.send(fail_silently=False)
+        return setup_url
+
+    @staticmethod
+    def validate_password_setup_token(uid: str, token: str):
+        """Returns the User if (uid, token) is valid, else None."""
+        from django.contrib.auth.tokens import default_token_generator
+        from django.utils.encoding import force_str
+        from django.utils.http import urlsafe_base64_decode
+
+        if not uid or not token:
+            return None
+        try:
+            user_id = force_str(urlsafe_base64_decode(uid))
+            user = User.objects.select_related('tenant', 'profile').filter(pk=user_id).first()
+        except Exception:
+            return None
+        if not user:
+            return None
+        if not default_token_generator.check_token(user, token):
+            return None
+        return user
+
+    @classmethod
+    def complete_password_setup(cls, uid: str, token: str, new_password: str) -> User:
+        user = cls.validate_password_setup_token(uid, token)
+        if not user:
+            raise serializers.ValidationError({"token": "This password setup link is invalid or has expired."})
+        if not new_password or len(new_password) < 8:
+            raise serializers.ValidationError({"new_password": "Password must be at least 8 characters long."})
+        user.set_password(new_password)
+        user.is_active = True
+        user.save(update_fields=['password', 'is_active'])
+        return user
+
+    @staticmethod
     def verify_email_otp(email: str, code: str, purpose: str, request=None):
         now = timezone.now()
         otp = EmailOTP.objects.filter(

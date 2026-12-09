@@ -16,6 +16,7 @@ from apps.users.views import (
     StaffRegistrationRequestViewSet
 )
 from apps.scheduling.views import ClientBookingPreferenceView
+from apps.users.password_setup_views import PasswordSetupView
 
 router = DefaultRouter()
 router.register(r'profiles', UserViewSet, basename='users')
@@ -34,6 +35,7 @@ urlpatterns = [
     
     path('auth/forgot-password/init/', ForgotPasswordInitView.as_view(), name='forgot_password_init'),
     path('auth/forgot-password/verify/', ForgotPasswordVerifyView.as_view(), name='forgot_password_verify'),
+    path('auth/setup-password/', PasswordSetupView.as_view(), name='setup_password'),
     
     path('auth/refresh/', CustomTokenRefreshView.as_view(), name='token_refresh'),
     path('auth/token/refresh/', CustomTokenRefreshView.as_view(), name='token_refresh_alt'),

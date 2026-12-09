@@ -265,20 +265,32 @@ class UserViewSet(viewsets.ModelViewSet):
         """
         Standard POST /api/users/ or /api/profiles/
         """
+        import secrets
         input_serializer = CreateUserSerializer(data=request.data)
         input_serializer.is_valid(raise_exception=True)
         data = input_serializer.validated_data
-        if data['role'] == UserRole.PLATFORM_ADMIN and not (request.user.is_superuser or getattr(request.user, 'role', None) == UserRole.PLATFORM_ADMIN):
+        role = data.get('role') or UserRole.CLIENT
+        if role == UserRole.PLATFORM_ADMIN and not (request.user.is_superuser or getattr(request.user, 'role', None) == UserRole.PLATFORM_ADMIN):
             return Response(
                 {"detail": "Cannot create Platform Admin from this endpoint."}, 
                 status=status.HTTP_403_FORBIDDEN
             )
+        password = data.get('password')
+        if not password:
+            if role == UserRole.CLIENT:
+                password = secrets.token_urlsafe(12)
+            else:
+                return Response({"password": ["This field is required."]}, status=status.HTTP_400_BAD_REQUEST)
+
         target_tenant = getattr(request, 'tenant', None) or getattr(request.user, 'tenant', None)
+        effective_referral = data.get('referral_code') or (
+            str(data['referred_by_id']) if data.get('referred_by_id') else None
+        )
         try:
             new_user = UserService.create_user_with_profile(
                 email=data['email'],
-                password=data['password'],
-                role=data['role'],
+                password=password,
+                role=role,
                 tenant=target_tenant,
                 location_ids=data.get('location_ids'),
                 nickname=data.get('nickname'),
@@ -300,10 +312,23 @@ class UserViewSet(viewsets.ModelViewSet):
                 postal_code=data.get('postal_code'),
                 emergency_contact_name=data.get('emergency_contact_name'),
                 emergency_contact_phone=data.get('emergency_contact_phone'),
-                referral_code=data.get('referral_code'),
+                referral_code=effective_referral,
             )
             self._apply_extra_member_fields(new_user, data, target_tenant, assigned_by=request.user)
-            return Response(UserSerializer(new_user).data, status=status.HTTP_201_CREATED)
+            new_user = User.objects.select_related('profile', 'profile__referred_by', 'profile__referred_by__profile').get(pk=new_user.pk)
+
+            resp_data = dict(UserSerializer(new_user).data)
+            if role == UserRole.CLIENT:
+                try:
+                    setup_url = AuthService.send_password_setup_email(new_user, request=request)
+                    resp_data['activation_email_sent'] = True
+                    resp_data['password_setup_url'] = setup_url
+                except Exception:
+                    _, _, setup_url = AuthService.build_password_setup_link(new_user, request=request)
+                    resp_data['activation_email_sent'] = False
+                    resp_data['password_setup_url'] = setup_url
+
+            return Response(resp_data, status=status.HTTP_201_CREATED)
         except ValidationError as e:
             return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -384,6 +409,9 @@ class UserViewSet(viewsets.ModelViewSet):
         data = input_serializer.validated_data
         target_tenant = getattr(request, 'tenant', None) or getattr(request.user, 'tenant', None)
         password = data.get('password') or secrets.token_urlsafe(12)
+        effective_referral = data.get('referral_code') or (
+            str(data['referred_by_id']) if data.get('referred_by_id') else None
+        )
         try:
             new_user = UserService.create_user_with_profile(
                 email=data['email'],
@@ -410,10 +438,22 @@ class UserViewSet(viewsets.ModelViewSet):
                 postal_code=data.get('postal_code'),
                 emergency_contact_name=data.get('emergency_contact_name'),
                 emergency_contact_phone=data.get('emergency_contact_phone'),
-                referral_code=data.get('referral_code'),
+                referral_code=effective_referral,
             )
             self._apply_extra_member_fields(new_user, data, target_tenant, assigned_by=request.user)
-            return Response(UserSerializer(new_user).data, status=status.HTTP_201_CREATED)
+            new_user = User.objects.select_related('profile', 'profile__referred_by', 'profile__referred_by__profile').get(pk=new_user.pk)
+
+            resp_data = dict(UserSerializer(new_user).data)
+            try:
+                setup_url = AuthService.send_password_setup_email(new_user, request=request)
+                resp_data['activation_email_sent'] = True
+                resp_data['password_setup_url'] = setup_url
+            except Exception:
+                _, _, setup_url = AuthService.build_password_setup_link(new_user, request=request)
+                resp_data['activation_email_sent'] = False
+                resp_data['password_setup_url'] = setup_url
+
+            return Response(resp_data, status=status.HTTP_201_CREATED)
         except ValidationError as e:
             return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 

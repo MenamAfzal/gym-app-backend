@@ -48,13 +48,34 @@ class ReferralService:
     @classmethod
     def resolve_referrer_by_code(cls, code: str, tenant=None) -> Optional[User]:
         """
-        Resolves the referrer User from a referral code string.
-        Matches exact profile referral_code, or matches the UUID prefix.
+        Resolves the referrer User from either:
+        1. A referring user's UUID (database ID),
+        2. An exact UserProfile.referral_code (e.g. 'REF-1234ABCD'), or
+        3. A 'REF-<8-hex>' UUID prefix fallback.
         """
         if not code:
             return None
 
-        clean_code = str(code).strip().upper()
+        raw_code = str(code).strip()
+        if not raw_code:
+            return None
+
+        # 0. Direct UUID lookup (when frontend/staff passes referring user's UUID)
+        import uuid as _uuid
+        try:
+            parsed_uuid = _uuid.UUID(raw_code)
+            qs = User.objects.select_related('tenant', 'profile').filter(id=parsed_uuid, is_active=True)
+            if tenant:
+                qs = qs.filter(tenant=tenant)
+            user_match = qs.first()
+            if user_match:
+                cls.get_or_create_referral_code(user_match)
+                return user_match
+            return None
+        except (ValueError, TypeError):
+            pass
+
+        clean_code = raw_code.upper()
 
         # 1. Direct match on UserProfile.referral_code
         profile = UserProfile.objects.select_related('user', 'user__tenant').filter(
@@ -208,7 +229,14 @@ class ReferralService:
         if already_referred:
             raise ValidationError("You have already redeemed a referral.")
 
-        referral_code = code or cls.get_or_create_referral_code(referrer)
+        canonical_code = cls.get_or_create_referral_code(referrer)
+        referral_code = canonical_code
+        if code:
+            import uuid as _uuid
+            try:
+                _uuid.UUID(str(code).strip())
+            except (ValueError, TypeError):
+                referral_code = str(code).strip()
 
         with transaction.atomic():
             # Check for existing pending invitation by email or code
@@ -235,6 +263,12 @@ class ReferralService:
                 referral.completed_at = timezone.now()
 
             referral.save()
+
+            # Always persist referred_by on referee's UserProfile so API responses return it
+            referee_profile, _ = UserProfile.objects.get_or_create(user=referee)
+            if referee_profile.referred_by_id != referrer.id:
+                referee_profile.referred_by = referrer
+                referee_profile.save(update_fields=['referred_by'])
 
             # ------------------------------------------------------------------
             # Award Rewards to Both Parties
