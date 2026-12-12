@@ -207,3 +207,101 @@ class ClientActivationAndReferralsTestCase(TestCase):
         )
         self.assertEqual(sched.status_code, 200)
         self.assertEqual(sched.data["results"][0]["referred_by"]["email"], "alice@corestudio.test")
+
+    def test_password_setup_complexity_rules_on_both_fields(self):
+        from apps.users.services import AuthService
+
+        new_client = User.objects.create_user(
+            email="pw_rules@corestudio.test",
+            password=None,
+            role=UserRole.CLIENT,
+            tenant=self.tenant,
+        )
+        uid, token, _ = AuthService.build_password_setup_link(new_client)
+        anon = APIClient()
+
+        # 1. GET HTML page renders complexity rules & pattern on both fields
+        get_html = anon.get(f"/api/v1/users/auth/setup-password/?uid={uid}&token={token}")
+        self.assertEqual(get_html.status_code, 200)
+        html_body = get_html.content.decode()
+        self.assertIn('id="new-pw-rules"', html_body)
+        self.assertIn('id="confirm-pw-rules"', html_body)
+        self.assertIn("At least one uppercase letter", html_body)
+        self.assertIn("At least one number", html_body)
+        self.assertIn("At least one special character", html_body)
+
+        # 2. Reject weak passwords missing each requirement (JSON)
+        weak_cases = [
+            ("Ab1!xyz", "8 characters"),       # < 8 chars
+            ("lowercase1!", "uppercase"),      # missing uppercase
+            ("Uppercase!", "number"),          # missing number
+            ("Uppercase1", "special"),         # missing special character
+        ]
+        for weak_pw, expected_keyword in weak_cases:
+            resp = anon.post(
+                "/api/v1/users/auth/setup-password/",
+                {
+                    "uid": uid,
+                    "token": token,
+                    "new_password": weak_pw,
+                    "confirm_password": weak_pw,
+                },
+                format="json",
+            )
+            self.assertEqual(resp.status_code, 400, f"Expected 400 for {weak_pw}, got {resp.status_code}: {resp.data}")
+            self.assertIn("new_password", resp.data)
+            self.assertIn("confirm_password", resp.data)
+            self.assertIn(expected_keyword, " ".join(resp.data["new_password"]).lower())
+            self.assertIn(expected_keyword, " ".join(resp.data["confirm_password"]).lower())
+
+        # 3. Valid new_password + weak/mismatched confirm_password -> rejected with confirm_password errors
+        resp_confirm = anon.post(
+            "/api/v1/users/auth/setup-password/",
+            {
+                "uid": uid,
+                "token": token,
+                "new_password": "StrongPass1!",
+                "confirm_password": "weak",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_confirm.status_code, 400)
+        self.assertNotIn("new_password", resp_confirm.data)
+        self.assertIn("confirm_password", resp_confirm.data)
+        confirm_err_text = " ".join(resp_confirm.data["confirm_password"]).lower()
+        self.assertIn("8 characters", confirm_err_text)
+        self.assertIn("uppercase", confirm_err_text)
+        self.assertIn("number", confirm_err_text)
+        self.assertIn("special", confirm_err_text)
+        self.assertIn("do not match", confirm_err_text)
+
+        # 4. HTML form POST with weak password returns 400 and shows specific rule errors
+        resp_html_weak = anon.post(
+            "/api/v1/users/auth/setup-password/",
+            {
+                "uid": uid,
+                "token": token,
+                "new_password": "password",
+                "confirm_password": "password",
+            },
+        )
+        self.assertEqual(resp_html_weak.status_code, 400)
+        weak_html = resp_html_weak.content.decode()
+        self.assertIn("uppercase letter", weak_html)
+        self.assertIn("number", weak_html)
+        self.assertIn("special character", weak_html)
+
+        # 5. Strong matching password succeeds (HTML & login works)
+        resp_ok = anon.post(
+            "/api/v1/users/auth/setup-password/",
+            {
+                "uid": uid,
+                "token": token,
+                "new_password": "StrongPass1!",
+                "confirm_password": "StrongPass1!",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_ok.status_code, 200, resp_ok.data)
+        new_client.refresh_from_db()
+        self.assertTrue(new_client.check_password("StrongPass1!"))

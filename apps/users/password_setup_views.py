@@ -17,12 +17,44 @@ def _wants_json(request) -> bool:
     )
 
 
-def _render_setup_html(*, title: str, gym_name: str, uid: str = '', token: str = '', email: str = '', error: str = '', success: bool = False) -> str:
+def _extract_error_messages(exc) -> list:
+    detail = getattr(exc, 'detail', None)
+    messages = []
+    if isinstance(detail, dict):
+        for field, val in detail.items():
+            prefix = ""
+            if field == "confirm_password":
+                prefix = "Confirm Password: "
+            elif field == "new_password":
+                prefix = "New Password: "
+            if isinstance(val, (list, tuple)):
+                for item in val:
+                    msg = str(item)
+                    if msg == "Passwords do not match.":
+                        messages.append(msg)
+                    else:
+                        messages.append(f"{prefix}{msg}" if prefix else msg)
+            else:
+                msg = str(val)
+                messages.append(f"{prefix}{msg}" if prefix else msg)
+    elif isinstance(detail, (list, tuple)):
+        messages.extend(str(item) for item in detail)
+    elif detail is not None:
+        messages.append(str(detail))
+    else:
+        messages.append(str(exc))
+    return messages
+
+
+def _render_setup_html(*, title: str, gym_name: str, uid: str = '', token: str = '', email: str = '', error: str = '', errors: list = None, success: bool = False) -> str:
     safe_gym = escape(gym_name or 'FitVerx')
     safe_email = escape(email or '')
     safe_error = escape(error or '')
     safe_uid = escape(uid or '')
     safe_token = escape(token or '')
+    error_list = [e for e in (errors or []) if e]
+    if safe_error and not error_list:
+        error_list = [error]
 
     if success:
         body = f"""
@@ -31,29 +63,115 @@ def _render_setup_html(*, title: str, gym_name: str, uid: str = '', token: str =
         <p>Your password for <strong>{safe_email}</strong> has been updated.</p>
         <p>You can now open the <strong>{safe_gym}</strong> Client App and log in with your email and new password.</p>
         """
-    elif error and not uid:
+    elif (error_list or safe_error) and not uid:
+        err_text = escape(error_list[0]) if error_list else safe_error
         body = f"""
         <div class="badge err">Link Invalid or Expired</div>
         <h1>Unable to Set Password</h1>
-        <p>{safe_error}</p>
+        <p>{err_text}</p>
         <p>Please ask your gym staff to resend your account activation link or use Forgot Password in the app.</p>
         """
     else:
-        err_block = f'<div class="alert">{safe_error}</div>' if safe_error else ''
+        if error_list:
+            err_items = "".join(f"<li>{escape(msg)}</li>" for msg in error_list)
+            err_block = f'<div class="alert" id="server-alert"><ul>{err_items}</ul></div>'
+        else:
+            err_block = ''
+        pw_pattern = r"(?=.*[A-Z])(?=.*[0-9])(?=.*[^A-Za-z0-9\s]).{8,}"
+        pw_title = "Minimum 8 characters, at least one uppercase letter, one number, and one special character."
         body = f"""
         <div class="badge">{safe_gym}</div>
         <h1>Set Your Account Password</h1>
         <p>Setting password for <strong>{safe_email}</strong></p>
         {err_block}
-        <form method="post">
+        <div class="alert" id="client-alert" style="display:none;"></div>
+        <form method="post" id="setup-form" novalidate>
           <input type="hidden" name="uid" value="{safe_uid}" />
           <input type="hidden" name="token" value="{safe_token}" />
-          <label for="new_password">New Password (min 8 characters)</label>
-          <input id="new_password" name="new_password" type="password" minlength="8" required autocomplete="new-password" />
+          <label for="new_password">New Password</label>
+          <input id="new_password" name="new_password" type="password" minlength="8" pattern="{pw_pattern}" title="{pw_title}" required autocomplete="new-password" />
+          <ul class="rules" id="new-pw-rules">
+            <li data-rule="len">At least 8 characters</li>
+            <li data-rule="upper">At least one uppercase letter (A-Z)</li>
+            <li data-rule="num">At least one number (0-9)</li>
+            <li data-rule="special">At least one special character (e.g. !@#$%^&amp;*)</li>
+          </ul>
           <label for="confirm_password">Confirm Password</label>
-          <input id="confirm_password" name="confirm_password" type="password" minlength="8" required autocomplete="new-password" />
-          <button type="submit">Activate Account &amp; Set Password</button>
+          <input id="confirm_password" name="confirm_password" type="password" minlength="8" pattern="{pw_pattern}" title="{pw_title}" required autocomplete="new-password" />
+          <ul class="rules" id="confirm-pw-rules">
+            <li data-rule="len">At least 8 characters</li>
+            <li data-rule="upper">At least one uppercase letter (A-Z)</li>
+            <li data-rule="num">At least one number (0-9)</li>
+            <li data-rule="special">At least one special character (e.g. !@#$%^&amp;*)</li>
+            <li data-rule="match">Matches New Password</li>
+          </ul>
+          <button type="submit" id="submit-btn">Activate Account &amp; Set Password</button>
         </form>
+        <script>
+          (function() {{
+            var form = document.getElementById('setup-form');
+            var newPw = document.getElementById('new_password');
+            var confirmPw = document.getElementById('confirm_password');
+            var alertBox = document.getElementById('client-alert');
+            var newRules = document.getElementById('new-pw-rules');
+            var confirmRules = document.getElementById('confirm-pw-rules');
+
+            function checkRules(val) {{
+              return {{
+                len: val.length >= 8,
+                upper: /[A-Z]/.test(val),
+                num: /[0-9]/.test(val),
+                special: /[^A-Za-z0-9\\s]/.test(val)
+              }};
+            }}
+
+            function updateChecklist(ul, checks) {{
+              var items = ul.querySelectorAll('li[data-rule]');
+              for (var i = 0; i < items.length; i++) {{
+                var key = items[i].getAttribute('data-rule');
+                if (checks[key]) {{
+                  items[i].classList.add('met');
+                }} else {{
+                  items[i].classList.remove('met');
+                }}
+              }}
+            }}
+
+            function refreshState() {{
+              var c1 = checkRules(newPw.value);
+              var c2 = checkRules(confirmPw.value);
+              c2.match = confirmPw.value.length > 0 && confirmPw.value === newPw.value;
+              updateChecklist(newRules, c1);
+              updateChecklist(confirmRules, c2);
+              return {{ c1: c1, c2: c2 }};
+            }}
+
+            newPw.addEventListener('input', refreshState);
+            confirmPw.addEventListener('input', refreshState);
+
+            form.addEventListener('submit', function(e) {{
+              var state = refreshState();
+              var errs = [];
+              if (!state.c1.len) errs.push('New Password must be at least 8 characters long.');
+              if (!state.c1.upper) errs.push('New Password must contain at least one uppercase letter.');
+              if (!state.c1.num) errs.push('New Password must contain at least one number.');
+              if (!state.c1.special) errs.push('New Password must contain at least one special character.');
+              if (!state.c2.len) errs.push('Confirm Password must be at least 8 characters long.');
+              if (!state.c2.upper) errs.push('Confirm Password must contain at least one uppercase letter.');
+              if (!state.c2.num) errs.push('Confirm Password must contain at least one number.');
+              if (!state.c2.special) errs.push('Confirm Password must contain at least one special character.');
+              if (newPw.value !== confirmPw.value) errs.push('Passwords do not match.');
+
+              if (errs.length > 0) {{
+                e.preventDefault();
+                alertBox.innerHTML = '<ul>' + errs.map(function(m) {{ return '<li>' + m + '</li>'; }}).join('') + '</ul>';
+                alertBox.style.display = 'block';
+              }} else {{
+                alertBox.style.display = 'none';
+              }}
+            }});
+          }})();
+        </script>
         """
 
     return f"""<!DOCTYPE html>
@@ -75,6 +193,12 @@ def _render_setup_html(*, title: str, gym_name: str, uid: str = '', token: str =
     .badge.ok {{ background: #ecfdf5; color: #047857; }}
     .badge.err {{ background: #fef2f2; color: #b91c1c; }}
     .alert {{ background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; padding: 10px 12px; border-radius: 8px; font-size: 13px; margin-top: 12px; }}
+    .alert ul {{ margin: 0; padding-left: 18px; }}
+    .rules {{ list-style: none; padding: 0; margin: 8px 0 0; font-size: 12px; color: #6b7280; }}
+    .rules li {{ margin: 3px 0; padding-left: 18px; position: relative; }}
+    .rules li::before {{ content: "○"; position: absolute; left: 0; color: #9ca3af; }}
+    .rules li.met {{ color: #047857; }}
+    .rules li.met::before {{ content: "✓"; color: #047857; font-weight: 700; }}
   </style>
 </head>
 <body>
@@ -138,37 +262,33 @@ class PasswordSetupView(APIView):
         new_password = str(request.data.get('new_password') or request.data.get('password') or '')
         confirm_password = request.data.get('confirm_password')
 
-        if confirm_password is not None and str(confirm_password) != new_password:
-            if _wants_json(request):
-                return Response({"confirm_password": ["Passwords do not match."]}, status=status.HTTP_400_BAD_REQUEST)
-            user = AuthService.validate_password_setup_token(uid, token)
-            gym_name = getattr(getattr(user, 'tenant', None), 'name', None) or 'FitVerx'
-            html = _render_setup_html(
-                title="Set Your Password",
-                gym_name=gym_name,
-                uid=uid if user else '',
-                token=token if user else '',
-                email=user.email if user else '',
-                error="Passwords do not match.",
-            )
-            return HttpResponse(html, status=400, content_type="text/html")
+        # For HTML form submissions, confirm_password is always required
+        if confirm_password is None and not _wants_json(request):
+            confirm_password = ''
 
         try:
-            user = AuthService.complete_password_setup(uid=uid, token=token, new_password=new_password)
+            user = AuthService.complete_password_setup(
+                uid=uid,
+                token=token,
+                new_password=new_password,
+                confirm_password=confirm_password,
+            )
         except Exception as exc:
-            err_msg = str(getattr(exc, 'detail', exc))
             if _wants_json(request):
                 detail = getattr(exc, 'detail', {"detail": str(exc)})
                 return Response(detail, status=status.HTTP_400_BAD_REQUEST)
             valid_user = AuthService.validate_password_setup_token(uid, token)
             gym_name = getattr(getattr(valid_user, 'tenant', None), 'name', None) or 'FitVerx'
+            err_messages = _extract_error_messages(exc) if valid_user else [
+                "This password setup link is invalid or has expired."
+            ]
             html = _render_setup_html(
                 title="Set Your Password",
                 gym_name=gym_name,
                 uid=uid if valid_user else '',
                 token=token if valid_user else '',
                 email=valid_user.email if valid_user else '',
-                error="Password must be at least 8 characters long." if valid_user else "This password setup link is invalid or has expired.",
+                errors=err_messages,
             )
             return HttpResponse(html, status=400, content_type="text/html")
 

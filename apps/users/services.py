@@ -551,13 +551,50 @@ class AuthService:
             return None
         return user
 
+    @staticmethod
+    def validate_password_complexity(password: str) -> list:
+        """
+        Enforces password complexity rules:
+        - Minimum 8 characters
+        - At least one uppercase letter (A-Z)
+        - At least one number (0-9)
+        - At least one special character (non-alphanumeric, non-whitespace)
+        """
+        import re
+        pw = password or ""
+        errors = []
+        if len(pw) < 8:
+            errors.append("Password must be at least 8 characters long.")
+        if not re.search(r'[A-Z]', pw):
+            errors.append("Password must contain at least one uppercase letter.")
+        if not re.search(r'[0-9]', pw):
+            errors.append("Password must contain at least one number.")
+        if not re.search(r'[^A-Za-z0-9\s]', pw):
+            errors.append("Password must contain at least one special character.")
+        return errors
+
     @classmethod
-    def complete_password_setup(cls, uid: str, token: str, new_password: str) -> User:
+    def complete_password_setup(cls, uid: str, token: str, new_password: str, confirm_password=None) -> User:
         user = cls.validate_password_setup_token(uid, token)
         if not user:
-            raise serializers.ValidationError({"token": "This password setup link is invalid or has expired."})
-        if not new_password or len(new_password) < 8:
-            raise serializers.ValidationError({"new_password": "Password must be at least 8 characters long."})
+            raise serializers.ValidationError({"token": ["This password setup link is invalid or has expired."]})
+
+        errors = {}
+        new_pw_errors = cls.validate_password_complexity(new_password)
+        if new_pw_errors:
+            errors["new_password"] = new_pw_errors
+
+        if confirm_password is not None:
+            confirm_str = str(confirm_password)
+            confirm_pw_errors = cls.validate_password_complexity(confirm_str)
+            if confirm_str != (new_password or ""):
+                confirm_pw_errors.append("Passwords do not match.")
+            if confirm_pw_errors:
+                errors["confirm_password"] = confirm_pw_errors
+
+        if errors:
+            raise serializers.ValidationError(errors)
+
         user.set_password(new_password)
         user.is_active = True
         user.save(update_fields=['password', 'is_active'])
