@@ -5,7 +5,7 @@ from django.db import transaction
 from django.db.models import Q
 from .models import (
     Location, Room, SpotType, RoomLayout, Spot, StaffLocation, StaffAvailability, ClassSubtype, ClassTemplate,
-    RecurrenceRule, ClassSession, Booking, Appointment, Waitlist,
+    RecurrenceRule, ClassSession, ZoomClass, Booking, Appointment, Waitlist,
     SubstituteRequest, PackageType, Package, PackageGrantSource, Payment, CancellationPolicy,
     PackageTypeSubtypeCredit, PackageSubtypeBalance,
     StaffClientAssignment, FacilityAccessLog, ClientBookingPreference,
@@ -347,6 +347,61 @@ class RecurrenceRuleSerializer(serializers.ModelSerializer):
         return data
 
 
+_UNSET = object()
+
+
+class ZoomClassSerializer(serializers.ModelSerializer):
+    session = serializers.PrimaryKeyRelatedField(queryset=ClassSession.all_objects.all())
+    link = serializers.URLField(max_length=1000)
+    zoom_meeting_id = serializers.CharField(
+        max_length=100, required=False, allow_blank=True, allow_null=True, default=''
+    )
+    passcode = serializers.CharField(
+        max_length=100, required=False, allow_blank=True, allow_null=True, default=''
+    )
+
+    class Meta:
+        model = ZoomClass
+        fields = ['id', 'session', 'link', 'zoom_meeting_id', 'passcode', 'created_at', 'updated_at']
+        read_only_fields = ['id', 'created_at', 'updated_at']
+
+    def validate_zoom_meeting_id(self, value):
+        return (value or '').strip()
+
+    def validate_passcode(self, value):
+        return (value or '').strip()
+
+    def validate_session(self, session):
+        request = self.context.get('request')
+        tenant = (
+            getattr(request, 'tenant', None)
+            or getattr(getattr(request, 'user', None), 'tenant', None)
+        )
+        if tenant and session.tenant_id != tenant.id:
+            raise serializers.ValidationError("Selected session does not belong to your gym.")
+        return session
+
+    def create(self, validated_data):
+        session = validated_data['session']
+        request = self.context.get('request')
+        tenant = (
+            validated_data.pop('tenant', None)
+            or session.tenant
+            or (getattr(request, 'tenant', None) if request else None)
+        )
+        defaults = {
+            'tenant': tenant,
+            'link': validated_data['link'],
+            'zoom_meeting_id': validated_data.get('zoom_meeting_id', ''),
+            'passcode': validated_data.get('passcode', ''),
+        }
+        zoom_obj, _ = ZoomClass.all_objects.update_or_create(
+            session=session,
+            defaults=defaults,
+        )
+        return zoom_obj
+
+
 class ClassSessionSerializer(serializers.ModelSerializer):
     template_name = serializers.CharField(source='template.name', read_only=True)
     description = serializers.CharField(source='template.description', read_only=True, default='')
@@ -375,6 +430,8 @@ class ClassSessionSerializer(serializers.ModelSerializer):
     capacity = serializers.IntegerField(required=False, allow_null=True, min_value=1)
     credit_cost = serializers.IntegerField(required=False, allow_null=True, min_value=1)
     effective_credit_cost = serializers.SerializerMethodField()
+    zoom_class = serializers.SerializerMethodField()
+    meeting_link = serializers.URLField(max_length=1000, required=False, allow_blank=True, allow_null=True)
 
     class Meta:
         model = ClassSession
@@ -387,6 +444,7 @@ class ClassSessionSerializer(serializers.ModelSerializer):
             'start_at', 'end_at', 'capacity', 'credit_cost', 'effective_credit_cost',
             'status', 'is_full',
             'booked_count', 'waitlist_count', 'bookings', 'user_booking_status', 'user_waitlist_id',
+            'zoom_class', 'meeting_link',
             'created_at'
         ]
         read_only_fields = [
@@ -394,6 +452,7 @@ class ClassSessionSerializer(serializers.ModelSerializer):
             'class_subtype', 'class_subtype_name', 'intensity',
             'location_id', 'location_name', 'room_name', 'layout_name', 'staff_name', 'staff_email', 'staff_image',
             'effective_credit_cost', 'is_full', 'booked_count', 'waitlist_count', 'bookings', 'user_booking_status', 'user_waitlist_id',
+            'zoom_class',
             'created_at'
         ]
 
@@ -406,7 +465,21 @@ class ClassSessionSerializer(serializers.ModelSerializer):
                 ClassSession.all_objects.filter(id=instance.id, status='scheduled').update(status='completed')
         return super().to_representation(instance)
 
+    def _sync_meeting_link(self, session, meeting_link):
+        if meeting_link is _UNSET:
+            return
+        cleaned = (meeting_link or '').strip()
+        if cleaned:
+            ZoomClass.all_objects.update_or_create(
+                session=session,
+                defaults={'tenant': session.tenant, 'link': cleaned},
+            )
+        else:
+            ZoomClass.all_objects.filter(session=session).delete()
+        session._state.fields_cache.pop('zoom_class', None)
+
     def create(self, validated_data):
+        meeting_link = validated_data.pop('meeting_link', _UNSET)
         start_at = validated_data.get('start_at')
         end_at = validated_data.get('end_at')
         template = validated_data.get('template')
@@ -431,7 +504,22 @@ class ClassSessionSerializer(serializers.ModelSerializer):
         if request and not validated_data.get('tenant'):
             validated_data['tenant'] = getattr(request, 'tenant', None) or (request.user.tenant if getattr(request, 'user', None) else None)
 
-        return super().create(validated_data)
+        session = super().create(validated_data)
+        self._sync_meeting_link(session, meeting_link)
+        return session
+
+    def update(self, instance, validated_data):
+        meeting_link = validated_data.pop('meeting_link', _UNSET)
+        session = super().update(instance, validated_data)
+        self._sync_meeting_link(session, meeting_link)
+        return session
+
+    def get_zoom_class(self, obj):
+        try:
+            zc = obj.zoom_class
+        except ZoomClass.DoesNotExist:
+            return None
+        return ZoomClassSerializer(zc, context=self.context).data
 
     def get_effective_credit_cost(self, obj):
         return obj.get_effective_credit_cost()

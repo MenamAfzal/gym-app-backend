@@ -17,7 +17,7 @@ from apps.core.tenants.context import get_current_tenant, set_current_tenant
 
 from .models import (
     Location, Room, SpotType, RoomLayout, Spot, StaffLocation, StaffAvailability, ClassTemplate,
-    RecurrenceRule, ClassSession, Booking, Appointment, Waitlist,
+    RecurrenceRule, ClassSession, ZoomClass, Booking, Appointment, Waitlist,
     SubstituteRequest, PackageType, Package, Payment, CancellationPolicy,
     StaffClientAssignment, Event, EventSession, EventEnrollment,
     TenantBookingSettings, FreeCreditGrant
@@ -26,7 +26,7 @@ from .serializers import (
     LocationSerializer, RoomSerializer, SpotTypeSerializer, RoomLayoutSerializer,
     RoomLayoutCreateSerializer, BookingChangeSpotSerializer, StaffLocationSerializer,
     StaffAvailabilitySerializer, ClassTemplateSerializer, RecurrenceRuleSerializer,
-    ClassSessionSerializer, BookingCreateSerializer, BookingReadSerializer,
+    ClassSessionSerializer, ZoomClassSerializer, BookingCreateSerializer, BookingReadSerializer,
     BookingEditSerializer, AppointmentSerializer, WaitlistSerializer,
     SubstituteRequestSerializer, PackageTypeSerializer, PackageSerializer,
     PaymentSerializer, CancellationPolicySerializer,
@@ -837,7 +837,7 @@ class ClassSessionViewSet(viewsets.ModelViewSet):
         ClassSession.auto_complete_past_sessions()
 
         qs = ClassSession.objects.select_related(
-            'template', 'template__location', 'template__class_subtype', 'room', 'staff', 'staff__profile'
+            'template', 'template__location', 'template__class_subtype', 'room', 'staff', 'staff__profile', 'zoom_class'
         ).prefetch_related(
             'bookings', 'bookings__client', 'bookings__client__profile', 'waitlists'
         )
@@ -4205,5 +4205,33 @@ class FreeCreditGrantViewSet(viewsets.ModelViewSet):
         grant.is_active = False
         grant.save(update_fields=['is_active', 'updated_at'])
         return Response({"detail": "Free credit grant deactivated."}, status=status.HTTP_200_OK)
+
+
+class ZoomClassViewSet(viewsets.ModelViewSet):
+    """
+    CRUD for session meeting / Zoom links.
+    Supports both full Zoom records (zoom_meeting_id, passcode, link) and link-only records.
+    """
+    queryset = ZoomClass.all_objects.all()
+    serializer_class = ZoomClassSerializer
+    permission_app = 'scheduling'
+    permission_resource = 'sessions'
+    permission_classes = [IsAuthenticated]
+
+    def get_permissions(self):
+        if self.action in ['create', 'update', 'partial_update', 'destroy']:
+            return [IsGymStaffOrOwner()]
+        return [IsAuthenticated()]
+
+    def get_queryset(self):
+        tenant = getattr(self.request, 'tenant', None) or getattr(self.request.user, 'tenant', None)
+        qs = ZoomClass.all_objects.select_related('session')
+        if tenant:
+            qs = qs.filter(tenant=tenant)
+        session_id = self.request.query_params.get('session') or self.request.query_params.get('session_id')
+        if session_id:
+            qs = qs.filter(session_id=session_id)
+        return qs
+
 
 

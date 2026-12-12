@@ -18,6 +18,7 @@ SCHEDULING_RESOURCE_MAP = {
     'modality': 'classes',
     'modalities': 'classes',
     'session': 'sessions',
+    'zoom-class': 'sessions',
     'event': 'sessions',
     'workshop': 'events',
     'mindbody-event': 'events',

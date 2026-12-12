@@ -354,12 +354,43 @@ class ClassSession(UUIDMixin, TimestampMixin, TenantMixin):
         # Legacy compat
         return self.end_at
 
+    @property
+    def meeting_link(self):
+        try:
+            return self.zoom_class.link
+        except ZoomClass.DoesNotExist:
+            return None
+
     def get_effective_credit_cost(self, tenant_settings=None):
         if self.credit_cost is not None:
             return self.credit_cost
         if tenant_settings is None:
             tenant_settings = TenantBookingSettings.get_or_create_for_tenant(self.tenant)
         return tenant_settings.session_booking_credits if tenant_settings else 1
+
+
+class ZoomClass(UUIDMixin, TimestampMixin, TenantMixin):
+    """
+    Virtual meeting / Zoom details attached to a ClassSession.
+    Supports both full Zoom details (zoom_meeting_id, passcode, link)
+    and link-only records (empty zoom_meeting_id and passcode).
+    """
+    session = models.OneToOneField(
+        ClassSession,
+        on_delete=models.CASCADE,
+        related_name='zoom_class',
+    )
+    link = models.URLField(max_length=1000)
+    zoom_meeting_id = models.CharField(max_length=100, blank=True, default='')
+    passcode = models.CharField(max_length=100, blank=True, default='')
+
+    class Meta:
+        ordering = ['-created_at']
+        verbose_name = 'Zoom Class'
+        verbose_name_plural = 'Zoom Classes'
+
+    def __str__(self):
+        return f"Zoom for {self.session_id}"
 
 
 class PackageType(UUIDMixin, TimestampMixin, TenantMixin):

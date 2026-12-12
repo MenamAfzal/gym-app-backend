@@ -8,7 +8,7 @@ from .views import (
     PackageViewSet, ReportsView, StaffAssignmentViewSet, ViewAllClientsAPIView,
     FacilityAccessViewSet, UpdateBookingAttributesAPIView,
     ClientBookingPreferenceView, EventViewSet, EventEnrollmentViewSet,
-    TenantBookingSettingsView, FreeCreditGrantViewSet
+    TenantBookingSettingsView, FreeCreditGrantViewSet, ZoomClassViewSet
 )
 from .modality_views import (
     ModalityViewSet,
@@ -30,6 +30,7 @@ router.register(r'class-templates', ClassTemplateViewSet, basename='class-templa
 router.register(r'class-subtypes', ClassSubtypeViewSet, basename='class-subtype')
 router.register(r'recurrence-rules', RecurrenceRuleViewSet, basename='recurrence-rule')
 router.register(r'sessions', ClassSessionViewSet, basename='session')
+router.register(r'zoom', ZoomClassViewSet, basename='zoom-class')
 router.register(r'events', ClassSessionViewSet, basename='event')
 router.register(r'workshops', EventViewSet, basename='workshop')
 router.register(r'mindbody-events', EventViewSet, basename='mindbody-event')

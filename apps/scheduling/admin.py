@@ -1,7 +1,7 @@
 from django.contrib import admin
 from .models import (
     Location, Room, SpotType, RoomLayout, Spot, StaffLocation, StaffAvailability, ClassTemplate,
-    RecurrenceRule, ClassSession, Booking, Appointment, Waitlist,
+    RecurrenceRule, ClassSession, ZoomClass, Booking, Appointment, Waitlist,
     SubstituteRequest, PackageType, Package, Payment, CancellationPolicy,
     StaffClientAssignment, TenantBookingSettings,
     Event, EventSession, EventEnrollment, Modality
@@ -80,6 +80,12 @@ class ClassSessionAdmin(TenantAdminMixin, admin.ModelAdmin):
     list_display = ('template', 'room', 'staff', 'start_at', 'end_at', 'status', 'tenant')
     list_filter = ('status', 'start_at', 'tenant')
     search_fields = ('template__name', 'staff__email')
+
+@admin.register(ZoomClass)
+class ZoomClassAdmin(TenantAdminMixin, admin.ModelAdmin):
+    list_display = ('session', 'link', 'zoom_meeting_id', 'tenant', 'created_at')
+    list_filter = ('tenant', 'created_at')
+    search_fields = ('link', 'zoom_meeting_id', 'session__template__name')
 
 @admin.register(PackageType)
 class PackageTypeAdmin(TenantAdminMixin, admin.ModelAdmin):
