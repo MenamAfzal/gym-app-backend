@@ -3204,14 +3204,25 @@ class ReportsView(APIView):
 
 
 class StaffAssignmentViewSet(viewsets.ModelViewSet):
-    queryset = StaffClientAssignment.objects.all()
+    queryset = StaffClientAssignment.all_objects.all()
     serializer_class = StaffAssignClientSerializer
     permission_classes = [IsAuthenticated]
     pagination_class = StandardResultsSetPagination
     
     def get_queryset(self):
         user = self.request.user
-        queryset = StaffClientAssignment.objects.all().select_related('staff__profile', 'client__profile')
+        tenant = getattr(self.request, 'tenant', None) or getattr(user, 'tenant', None)
+        queryset = StaffClientAssignment.all_objects.select_related('staff__profile', 'client__profile')
+        if tenant:
+            queryset = queryset.filter(tenant=tenant)
+
+        client_id = self.request.query_params.get('client') or self.request.query_params.get('client_id')
+        if client_id:
+            queryset = queryset.filter(client_id=client_id)
+        staff_id = self.request.query_params.get('staff') or self.request.query_params.get('staff_id')
+        if staff_id:
+            queryset = queryset.filter(staff_id=staff_id)
+
         manager_loc_ids = PermissionService.get_manager_location_ids(user)
         if manager_loc_ids is not None:
             return queryset.filter(
@@ -3220,16 +3231,36 @@ class StaffAssignmentViewSet(viewsets.ModelViewSet):
             ).distinct()
         if user.role == UserRole.TRAINER:
             return queryset.filter(staff=user)
-        elif user.role in [UserRole.GYM_OWNER, UserRole.GYM_MANAGER]:
+        elif user.role in [UserRole.GYM_OWNER, UserRole.GYM_MANAGER, UserRole.FRONT_DESK, UserRole.PLATFORM_ADMIN] or user.is_superuser:
             return queryset
+        elif user.role == UserRole.CLIENT:
+            return queryset.filter(client=user)
         return queryset.none()
+
+    def perform_destroy(self, instance):
+        from apps.users.models import UserProfile
+        client = instance.client
+        staff_id = instance.staff_id
+        instance.delete()
+        profile = UserProfile.objects.filter(user=client).first()
+        if profile and profile.assigned_trainer_id == staff_id:
+            remaining = StaffClientAssignment.all_objects.filter(client=client).order_by('-created_at').first()
+            profile.assigned_trainer = remaining.staff if remaining else None
+            profile.save(update_fields=['assigned_trainer'])
     
     @action(detail=False, methods=['post'], url_path='bulk-assign')
     def bulk_assign(self, request):
+        from apps.users.models import UserProfile
         staff_id = request.data.get('staff')
         client_ids = request.data.get('clients', [])
+        tenant = getattr(request, 'tenant', None) or getattr(request.user, 'tenant', None)
 
-        staff = get_object_or_404(User, id=staff_id, role='trainer', tenant=request.tenant)
+        staff = get_object_or_404(
+            User,
+            id=staff_id,
+            role__in=[UserRole.TRAINER, UserRole.GYM_OWNER, UserRole.GYM_MANAGER],
+            tenant=tenant,
+        )
         manager_loc_ids = PermissionService.get_manager_location_ids(request.user)
         if manager_loc_ids is not None:
             if not StaffLocation.objects.filter(staff=staff, location_id__in=manager_loc_ids).exists():
@@ -3238,13 +3269,13 @@ class StaffAssignmentViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_403_FORBIDDEN
                 )
 
-        valid_clients = User.objects.filter(
+        valid_clients = list(User.objects.filter(
             id__in=client_ids, 
             role='client', 
-            tenant=request.tenant
-        ).values_list('id', flat=True)
+            tenant=tenant
+        ).values_list('id', flat=True))
 
-        invalid_ids = set(client_ids) - set([str(cid) for cid in valid_clients])
+        invalid_ids = set(str(cid) for cid in client_ids) - set(str(cid) for cid in valid_clients)
         if invalid_ids:
             return Response(
                 {"detail": f"Invalid client IDs: {list(invalid_ids)}"},
@@ -3255,11 +3286,15 @@ class StaffAssignmentViewSet(viewsets.ModelViewSet):
             StaffClientAssignment(
                 staff=staff, 
                 client_id=c_id, 
-                tenant=request.tenant
+                tenant=tenant
             ) for c_id in valid_clients
         ]
         
-        StaffClientAssignment.objects.bulk_create(assignments, ignore_conflicts=True)
+        StaffClientAssignment.all_objects.bulk_create(assignments, ignore_conflicts=True)
+        for c_id in valid_clients:
+            profile, _ = UserProfile.objects.get_or_create(user_id=c_id)
+            profile.assigned_trainer = staff
+            profile.save(update_fields=['assigned_trainer'])
         
         return Response({
             "detail": f"Successfully processed {len(valid_clients)} assignments."

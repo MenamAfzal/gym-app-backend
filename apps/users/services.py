@@ -222,6 +222,8 @@ class UserService:
         if profile_data:
             profile, _ = UserProfile.objects.get_or_create(user=user)
             old_gender = profile.gender
+            has_assigned_trainer = 'assigned_trainer' in profile_data
+            old_trainer = profile.assigned_trainer if has_assigned_trainer else None
             
             # Special handling for images to prevent clearing if not provided in partial update
             profile_image = profile_data.pop('profile_image', None)
@@ -231,6 +233,23 @@ class UserService:
             for attr, value in profile_data.items():
                 setattr(profile, attr, value)
             profile.save()
+            user.profile = profile
+
+            if has_assigned_trainer:
+                from apps.scheduling.models import StaffClientAssignment
+                new_trainer = profile.assigned_trainer
+                if old_trainer and old_trainer != new_trainer:
+                    StaffClientAssignment.all_objects.filter(staff=old_trainer, client=user).delete()
+                if new_trainer:
+                    tenant = user.tenant or new_trainer.tenant
+                    StaffClientAssignment.all_objects.get_or_create(
+                        staff=new_trainer,
+                        client=user,
+                        defaults={'tenant': tenant},
+                    )
+                else:
+                    # Coach explicitly cleared: remove existing staff-client assignments for this client
+                    StaffClientAssignment.all_objects.filter(client=user).delete()
 
             if 'gender' in profile_data and profile.gender != old_gender:
                 try:

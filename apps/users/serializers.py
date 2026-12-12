@@ -71,9 +71,98 @@ def _serialize_referred_by_user(user):
     }
 
 
+ASSIGNED_TRAINER_ALIASES = (
+    'assigned_trainer',
+    'assigned_trainer_id',
+    'assignedTrainer',
+    'assignedTrainerId',
+    'dedicated_coach',
+    'dedicated_coach_id',
+    'dedicatedCoach',
+    'dedicatedCoachId',
+    'coach',
+    'coach_id',
+    'coachId',
+    'trainer',
+    'trainer_id',
+    'trainerId',
+)
+
+
+def _normalize_assigned_trainer_aliases(data_dict: dict) -> dict:
+    """
+    Normalizes coach/trainer assignment aliases into canonical `assigned_trainer`
+    and treats empty strings as None so unassigning works cleanly.
+    """
+    for alias in ASSIGNED_TRAINER_ALIASES:
+        if alias in data_dict:
+            raw_val = data_dict[alias]
+            if isinstance(raw_val, dict):
+                raw_val = raw_val.get('id')
+            if raw_val == '':
+                raw_val = None
+            if 'assigned_trainer' not in data_dict or alias == 'assigned_trainer':
+                data_dict['assigned_trainer'] = raw_val
+            break
+    return data_dict
+
+
+def _resolve_assigned_trainer(user):
+    """
+    Returns the assigned coach/trainer User for a client, checking
+    UserProfile.assigned_trainer first and falling back to StaffClientAssignment.
+    """
+    if not user:
+        return None
+    prof = getattr(user, 'profile', None)
+    if prof and getattr(prof, 'assigned_trainer_id', None):
+        return prof.assigned_trainer
+    try:
+        from apps.scheduling.models import StaffClientAssignment
+        assignment = (
+            StaffClientAssignment.all_objects.filter(client=user)
+            .select_related('staff', 'staff__profile')
+            .order_by('-created_at')
+            .first()
+        )
+        if assignment and assignment.staff:
+            return assignment.staff
+    except Exception:
+        pass
+    return None
+
+
+def _serialize_assigned_trainer(user):
+    """
+    Returns full assigned coach/trainer details dict for a client, or None if unassigned.
+    """
+    trainer = _resolve_assigned_trainer(user)
+    if not trainer:
+        return None
+    t_prof = getattr(trainer, 'profile', None)
+    first_name = (getattr(t_prof, 'first_name', '') if t_prof else '') or trainer.first_name or ''
+    last_name = (getattr(t_prof, 'last_name', '') if t_prof else '') or trainer.last_name or ''
+    nickname = (getattr(t_prof, 'nickname', '') if t_prof else '') or ''
+    full_name = f"{first_name} {last_name}".strip() or nickname or trainer.email
+    return {
+        "id": str(trainer.id),
+        "email": trainer.email,
+        "role": trainer.role,
+        "first_name": first_name,
+        "last_name": last_name,
+        "full_name": full_name,
+        "name": full_name,
+        "nickname": nickname,
+    }
+
+
 class UserProfileSerializer(serializers.ModelSerializer):
     """Serializer for user profile data with all extended fields."""
     referred_by_details = serializers.SerializerMethodField()
+    assigned_trainer = serializers.PrimaryKeyRelatedField(
+        queryset=User.objects.all(), required=False, allow_null=True
+    )
+    assigned_trainer_details = serializers.SerializerMethodField()
     
     class Meta:
         model = UserProfile
@@ -87,20 +176,41 @@ class UserProfileSerializer(serializers.ModelSerializer):
             # Emergency Contact
             'emergency_contact_name', 'emergency_contact_phone',
             'is_available_for_scheduling',
+            # Dedicated Coach / Trainer
+            'assigned_trainer', 'assigned_trainer_details',
             # Referral, PAR-Q & Staff Payroll
             'referral_code', 'referred_by', 'referred_by_details',
             'parq_completed', 'parq_completed_at', 'parq_notes',
             'hourly_rate',
         ]
-        read_only_fields = ['id', 'created_at', 'referral_code', 'referred_by_details']
+        read_only_fields = ['id', 'created_at', 'referral_code', 'referred_by_details', 'assigned_trainer_details']
 
     def get_referred_by_details(self, obj):
         return _serialize_referred_by_user(getattr(obj, 'user', None))
+
+    def get_assigned_trainer_details(self, obj):
+        return _serialize_assigned_trainer(getattr(obj, 'user', None))
+
+    def validate_assigned_trainer(self, value):
+        if value is None:
+            return None
+        if value.role not in [UserRole.TRAINER, UserRole.GYM_OWNER, UserRole.GYM_MANAGER]:
+            raise serializers.ValidationError("Assigned coach must be a trainer, gym manager, or gym owner.")
+        request = self.context.get('request')
+        tenant = (
+            getattr(request, 'tenant', None)
+            or getattr(getattr(request, 'user', None), 'tenant', None)
+            or getattr(getattr(self.instance, 'user', None), 'tenant', None)
+        )
+        if tenant and value.tenant_id != tenant.id:
+            raise serializers.ValidationError("Assigned coach must belong to the same gym.")
+        return value
 
     def to_internal_value(self, data):
         import uuid as _uuid
         data_copy = data.dict() if hasattr(data, 'dict') else (data.copy() if hasattr(data, 'copy') else dict(data))
         _normalize_unit_aliases(data_copy)
+        _normalize_assigned_trainer_aliases(data_copy)
 
         # Normalize referral aliases: referred_by, referrer_id, referring_member_id -> referred_by_id or referral_code
         for alias in ('referred_by', 'referrer_id', 'referring_member_id'):
@@ -124,6 +234,10 @@ class UserProfileSerializer(serializers.ModelSerializer):
         rep['weigthunit'] = rep.get('weight_unit', '') or ''
         rep['heightunit'] = rep.get('height_unit', '') or ''
         rep['dateunit'] = rep.get('date_unit', '') or ''
+        if not rep.get('assigned_trainer'):
+            resolved = _resolve_assigned_trainer(getattr(instance, 'user', None))
+            if resolved:
+                rep['assigned_trainer'] = str(resolved.id)
         return rep
 
 class UserSerializer(serializers.ModelSerializer):
@@ -568,18 +682,32 @@ class UserSerializer(serializers.ModelSerializer):
     profile = UserProfileSerializer(required=False)
     assigned_locations = serializers.SerializerMethodField()
     referred_by = serializers.SerializerMethodField()
+    assigned_trainer = serializers.SerializerMethodField()
+    assigned_trainer_details = serializers.SerializerMethodField()
 
     class Meta:
         model = User
         fields = [
             'id', 'email', 'role', 'profile', 'assigned_locations',
+            'assigned_trainer', 'assigned_trainer_details',
             'date_joined', 'last_login', 'is_active',
             'lifecycle_status', 'lead_source', 'tags', 'referred_by',
         ]
-        read_only_fields = ['id', 'email', 'role', 'assigned_locations', 'date_joined', 'last_login', 'is_active', 'referred_by']
+        read_only_fields = [
+            'id', 'email', 'role', 'assigned_locations',
+            'assigned_trainer', 'assigned_trainer_details',
+            'date_joined', 'last_login', 'is_active', 'referred_by',
+        ]
 
     def get_referred_by(self, obj):
         return _serialize_referred_by_user(obj)
+
+    def get_assigned_trainer(self, obj):
+        trainer = _resolve_assigned_trainer(obj)
+        return str(trainer.id) if trainer else None
+
+    def get_assigned_trainer_details(self, obj):
+        return _serialize_assigned_trainer(obj)
 
     def get_assigned_locations(self, obj):
         if not hasattr(obj, 'staff_locations'):
@@ -598,14 +726,16 @@ class UserSerializer(serializers.ModelSerializer):
 
     def to_internal_value(self, data):
         """
-        Allows flat top-level profile fields (e.g. weightunit, heightunit, dateunit, first_name, etc.)
+        Allows flat top-level profile fields (e.g. weightunit, heightunit, dateunit, first_name, assigned_trainer, etc.)
         in addition to nested {"profile": {...}} payloads.
         """
         raw_dict = data.dict() if hasattr(data, 'dict') else (data.copy() if hasattr(data, 'copy') else dict(data))
         _normalize_unit_aliases(raw_dict)
+        _normalize_assigned_trainer_aliases(raw_dict)
 
         profile_sub = dict(raw_dict.get('profile')) if isinstance(raw_dict.get('profile'), dict) else {}
         _normalize_unit_aliases(profile_sub)
+        _normalize_assigned_trainer_aliases(profile_sub)
 
         profile_field_names = set(UserProfileSerializer.Meta.fields)
         for field_name in profile_field_names:
@@ -678,6 +808,8 @@ class ForgotPasswordVerifySerializer(serializers.Serializer):
 class ClientDetailedSchedulingSerializer(serializers.ModelSerializer):
     profile = UserProfileSerializer(read_only=True)
     referred_by = serializers.SerializerMethodField()
+    assigned_trainer = serializers.SerializerMethodField()
+    assigned_trainer_details = serializers.SerializerMethodField()
     last_seen = serializers.SerializerMethodField()
     membership_status = serializers.SerializerMethodField()
     stats = serializers.SerializerMethodField()
@@ -694,7 +826,9 @@ class ClientDetailedSchedulingSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = [
-            'id', 'email', 'role', 'profile', 'referred_by', 'date_joined', 'last_login', 'is_active',
+            'id', 'email', 'role', 'profile', 'referred_by',
+            'assigned_trainer', 'assigned_trainer_details',
+            'date_joined', 'last_login', 'is_active',
             'lifecycle_status', 'lead_source', 'tags', 'last_seen', 'membership_status',
             'stats', 'next_class_session', 'previous_class_session',
             'next_appointment', 'previous_appointment', 'packages',
@@ -704,6 +838,13 @@ class ClientDetailedSchedulingSerializer(serializers.ModelSerializer):
 
     def get_referred_by(self, obj):
         return _serialize_referred_by_user(obj)
+
+    def get_assigned_trainer(self, obj):
+        trainer = _resolve_assigned_trainer(obj)
+        return str(trainer.id) if trainer else None
+
+    def get_assigned_trainer_details(self, obj):
+        return _serialize_assigned_trainer(obj)
 
     def get_last_seen(self, obj):
         timestamps = []

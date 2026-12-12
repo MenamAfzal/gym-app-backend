@@ -1511,19 +1511,65 @@ class CancellationPolicySerializer(serializers.ModelSerializer):
 
 
 class StaffAssignClientSerializer(serializers.ModelSerializer):
-    staff_name = serializers.CharField(source='staff.profile.nickname', read_only=True)
-    client_name = serializers.CharField(source='client.profile.nickname', read_only=True)
+    staff = serializers.PrimaryKeyRelatedField(queryset=User.objects.all())
+    client = serializers.PrimaryKeyRelatedField(queryset=User.objects.all())
+    staff_name = serializers.SerializerMethodField()
+    client_name = serializers.SerializerMethodField()
     client_email = serializers.EmailField(source='client.email', read_only=True)
 
     class Meta:
         model = StaffClientAssignment
         fields = ['id', 'staff', 'client', 'staff_name', 'client_name', 'client_email']
-        read_only_fields = ['id']
+        read_only_fields = ['id', 'staff_name', 'client_name', 'client_email']
+
+    def get_staff_name(self, obj):
+        prof = getattr(obj.staff, 'profile', None)
+        if prof:
+            name = f"{getattr(prof, 'first_name', '')} {getattr(prof, 'last_name', '')}".strip() or getattr(prof, 'nickname', '')
+            if name:
+                return name
+        return obj.staff.email
+
+    def get_client_name(self, obj):
+        prof = getattr(obj.client, 'profile', None)
+        if prof:
+            name = f"{getattr(prof, 'first_name', '')} {getattr(prof, 'last_name', '')}".strip() or getattr(prof, 'nickname', '')
+            if name:
+                return name
+        return obj.client.email
 
     def validate(self, data):
-        if data['staff'].tenant != data['client'].tenant:
+        staff = data['staff']
+        client = data['client']
+        if staff.tenant_id != client.tenant_id:
             raise serializers.ValidationError("Staff and Client must belong to the same gym.")
+        if staff.role not in [UserRole.TRAINER, UserRole.GYM_OWNER, UserRole.GYM_MANAGER]:
+            raise serializers.ValidationError({"staff": "Assigned coach must be a trainer, gym manager, or gym owner."})
+        if client.role != UserRole.CLIENT:
+            raise serializers.ValidationError({"client": "Target user must be a client."})
         return data
+
+    def create(self, validated_data):
+        from apps.users.models import UserProfile
+        staff = validated_data['staff']
+        client = validated_data['client']
+        request = self.context.get('request')
+        tenant = (
+            validated_data.get('tenant')
+            or getattr(request, 'tenant', None)
+            or client.tenant
+            or staff.tenant
+        )
+        assignment, _ = StaffClientAssignment.all_objects.get_or_create(
+            staff=staff,
+            client=client,
+            defaults={'tenant': tenant},
+        )
+        profile, _ = UserProfile.objects.get_or_create(user=client)
+        if profile.assigned_trainer_id != staff.id:
+            profile.assigned_trainer = staff
+            profile.save(update_fields=['assigned_trainer'])
+        return assignment
 
 class FacilityAccessLogSerializer(serializers.ModelSerializer):
     client_email = serializers.CharField(source='client.email', read_only=True)

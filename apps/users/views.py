@@ -774,8 +774,14 @@ class UserViewSet(viewsets.ModelViewSet):
             for a in appts:
                 appts_map.setdefault(a.provider_id, []).append(a)
                 
-            # Fetch client assignments
-            clients = StaffClientAssignment.objects.filter(staff_id__in=user_ids).select_related('client', 'client__profile')
+            # Fetch client assignments (sync any legacy UserProfile.assigned_trainer links if missing)
+            for prof in UserProfile.objects.filter(assigned_trainer_id__in=user_ids).select_related('user', 'assigned_trainer'):
+                StaffClientAssignment.all_objects.get_or_create(
+                    staff=prof.assigned_trainer,
+                    client=prof.user,
+                    defaults={'tenant': prof.user.tenant or prof.assigned_trainer.tenant},
+                )
+            clients = StaffClientAssignment.all_objects.filter(staff_id__in=user_ids).select_related('client', 'client__profile')
             clients_map = {}
             for c in clients:
                 clients_map.setdefault(c.staff_id, []).append(c)
@@ -852,7 +858,13 @@ class UserViewSet(viewsets.ModelViewSet):
             user.prefetched_availabilities = list(avails_qs)
             user.prefetched_sessions = list(ClassSession.objects.filter(staff=user).select_related('template', 'template__location', 'room'))
             user.prefetched_provider_appointments = list(Appointment.objects.filter(provider=user).select_related('client', 'client__profile', 'location', 'room'))
-            user.prefetched_assigned_clients = list(StaffClientAssignment.objects.filter(staff=user).select_related('client', 'client__profile'))
+            for prof in UserProfile.objects.filter(assigned_trainer=user).select_related('user'):
+                StaffClientAssignment.all_objects.get_or_create(
+                    staff=user,
+                    client=prof.user,
+                    defaults={'tenant': prof.user.tenant or user.tenant},
+                )
+            user.prefetched_assigned_clients = list(StaffClientAssignment.all_objects.filter(staff=user).select_related('client', 'client__profile'))
             user.prefetched_raised_subs = list(SubstituteRequest.objects.filter(requested_by_staff=user).select_related('session', 'session__template', 'accepted_by_staff'))
             user.prefetched_accepted_subs = list(SubstituteRequest.objects.filter(accepted_by_staff=user).select_related('session', 'session__template', 'requested_by_staff'))
             
