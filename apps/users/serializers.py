@@ -864,8 +864,10 @@ class ClientDetailedSchedulingSerializer(serializers.ModelSerializer):
             "credits_remaining": p.credits_remaining,
             "purchased_at": p.purchased_at.isoformat(),
             "expires_at": p.expires_at.isoformat(),
+            "is_frozen": p.status == "frozen",
             "frozen_at": p.frozen_at.isoformat() if p.frozen_at else None,
             "freeze_end_date": p.freeze_end_date.isoformat() if p.freeze_end_date else None,
+            "freeze_reason": p.freeze_reason if (p.status == "frozen" and p.freeze_reason) else None,
             "cancelled_at": p.cancelled_at.isoformat() if p.cancelled_at else None,
         } for p in all_packages]
 

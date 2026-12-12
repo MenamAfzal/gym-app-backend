@@ -233,3 +233,69 @@ class MembershipEntitlementsTestCase(TestCase):
             format="json",
         )
         self.assertEqual(b_resp.status_code, 201, b_resp.data)
+
+    def test_freeze_reason_returned_in_client_and_admin_package_apis(self):
+        plan_resp = self.owner_api.post(
+            "/api/v1/scheduling/memberships/",
+            {
+                "location": str(self.location.id),
+                "name": "Standard Monthly",
+                "class_credits": 10,
+                "price": "80.00",
+                "validity_days": 30,
+                "billing_cycle": "monthly",
+            },
+            format="json",
+        )
+        self.assertEqual(plan_resp.status_code, 201, plan_resp.data)
+        assign_resp = self.owner_api.post(
+            "/api/v1/scheduling/client-memberships/",
+            {"client": str(self.client_user.id), "package_type": plan_resp.data["id"]},
+            format="json",
+        )
+        self.assertEqual(assign_resp.status_code, 201, assign_resp.data)
+        pkg_id = assign_resp.data["id"]
+
+        # Not frozen initially -> is_frozen=False, freeze_reason=None
+        self.assertFalse(assign_resp.data["is_frozen"])
+        self.assertIsNone(assign_resp.data["freeze_reason"])
+
+        # Admin freezes package with a reason
+        freeze_resp = self.owner_api.post(
+            f"/api/v1/payments/packages/{pkg_id}/freeze/",
+            {"reason": "Medical recovery"},
+            format="json",
+        )
+        self.assertEqual(freeze_resp.status_code, 200, freeze_resp.data)
+
+        # 1. Client App: my-active-packages returns frozen status + exact freeze_reason
+        client_pkgs = self.member_api.get("/api/v1/scheduling/packages/my-active-packages/")
+        self.assertEqual(client_pkgs.status_code, 200)
+        self.assertEqual(len(client_pkgs.data), 1)
+        self.assertEqual(client_pkgs.data[0]["status"], "frozen")
+        self.assertTrue(client_pkgs.data[0]["is_frozen"])
+        self.assertEqual(client_pkgs.data[0]["freeze_reason"], "Medical recovery")
+
+        # 2. Gym Admin Portal: package details endpoint returns saved freeze_reason
+        admin_detail = self.owner_api.get(f"/api/v1/scheduling/packages/{pkg_id}/")
+        self.assertEqual(admin_detail.status_code, 200)
+        self.assertEqual(admin_detail.data["status"], "frozen")
+        self.assertTrue(admin_detail.data["is_frozen"])
+        self.assertEqual(admin_detail.data["freeze_reason"], "Medical recovery")
+
+        # 3. Gym Admin Portal: clients-detailed-scheduling returns saved freeze_reason
+        admin_client = self.owner_api.get(
+            f"/api/v1/users/profiles/clients-detailed-scheduling/?id={self.client_user.id}"
+        )
+        self.assertEqual(admin_client.status_code, 200)
+        pkg_in_client = admin_client.data["results"][0]["packages"][0]
+        self.assertEqual(pkg_in_client["status"], "frozen")
+        self.assertTrue(pkg_in_client["is_frozen"])
+        self.assertEqual(pkg_in_client["freeze_reason"], "Medical recovery")
+
+        # 4. After unfreeze -> is_frozen=False, freeze_reason=None
+        self.assertEqual(self.owner_api.post(f"/api/v1/payments/packages/{pkg_id}/unfreeze/").status_code, 200)
+        after_detail = self.owner_api.get(f"/api/v1/scheduling/packages/{pkg_id}/")
+        self.assertEqual(after_detail.data["status"], "active")
+        self.assertFalse(after_detail.data["is_frozen"])
+        self.assertIsNone(after_detail.data["freeze_reason"])

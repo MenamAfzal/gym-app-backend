@@ -2995,8 +2995,10 @@ class PackageViewSet(viewsets.ModelViewSet):
         return super().get_permissions()
 
     def get_queryset(self):
-        qs = Package.objects.select_related(
-            'package_type', 'package_type__location', 'client', 'client__profile', 'assigned_by'
+        tenant = getattr(self.request, 'tenant', None) or getattr(self.request.user, 'tenant', None)
+        base_qs = Package.all_objects.filter(tenant=tenant) if tenant else Package.objects.all()
+        qs = base_qs.select_related(
+            'package_type', 'package_type__location', 'package_type__class_subtype', 'client', 'client__profile', 'assigned_by'
         )
         manager_loc_ids = PermissionService.get_manager_location_ids(self.request.user)
         if manager_loc_ids is not None:
@@ -3014,11 +3016,18 @@ class PackageViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'], url_path='my-active-packages')
     def my_active_packages(self, request):
-        packages = Package.objects.filter(
+        tenant = getattr(request, 'tenant', None) or getattr(request.user, 'tenant', None)
+        base_qs = Package.all_objects.filter(tenant=tenant) if tenant else Package.objects.all()
+        packages = base_qs.filter(
             client=request.user,
-            credits_remaining__gt=0,
-            expires_at__gt=timezone.now()
-        ).select_related('package_type', 'package_type__location', 'client', 'client__profile', 'assigned_by')
+            expires_at__gt=timezone.now(),
+        ).exclude(status='canceled').filter(
+            Q(credits_remaining__gt=0)
+            | Q(status='frozen')
+            | Q(package_type__unlimited_classes=True)
+            | Q(package_type__unlimited_appointments=True)
+            | Q(package_type__unlimited_events=True)
+        ).select_related('package_type', 'package_type__location', 'package_type__class_subtype', 'client', 'client__profile', 'assigned_by')
         service_type = request.query_params.get('service_type')
         if service_type:
             packages = packages.filter(package_type__service_type=service_type)

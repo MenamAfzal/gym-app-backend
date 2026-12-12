@@ -797,6 +797,8 @@ class PackageSerializer(serializers.ModelSerializer):
     client_email = serializers.CharField(source='client.email', read_only=True)
     location = LocationSerializer(source='package_type.location', read_only=True)
     is_canceled = serializers.SerializerMethodField()
+    is_frozen = serializers.SerializerMethodField()
+    freeze_reason = serializers.SerializerMethodField()
     assigned_by_email = serializers.CharField(source='assigned_by.email', read_only=True)
 
     class Meta:
@@ -811,12 +813,14 @@ class PackageSerializer(serializers.ModelSerializer):
             'entitlements',
             'purchased_at', 'expires_at', 'created_at',
             'location', 'status', 'cancel_at_period_end', 'is_canceled',
+            'is_frozen', 'frozen_at', 'freeze_end_date', 'freeze_reason', 'cancelled_at',
             'grant_source', 'is_complimentary', 'assigned_by', 'assigned_by_email', 'price'
         ]
         read_only_fields = [
             'id', 'client_name', 'client_email', 'package_type_name', 'service_type', 'is_membership',
             'unlimited_classes', 'unlimited_appointments', 'unlimited_events', 'entitlements',
-            'created_at', 'location', 'is_canceled', 'grant_source', 'is_complimentary',
+            'created_at', 'location', 'is_canceled', 'is_frozen', 'frozen_at', 'freeze_end_date',
+            'freeze_reason', 'cancelled_at', 'grant_source', 'is_complimentary',
             'assigned_by', 'assigned_by_email', 'total_credits_allocated',
             'total_class_credits_allocated', 'total_appointment_credits_allocated', 'total_event_credits_allocated',
         ]
@@ -857,6 +861,14 @@ class PackageSerializer(serializers.ModelSerializer):
 
     def get_is_canceled(self, obj):
         return obj.status == 'canceled' or obj.cancel_at_period_end
+
+    def get_is_frozen(self, obj):
+        return obj.status == 'frozen'
+
+    def get_freeze_reason(self, obj):
+        if obj.status == 'frozen' and obj.freeze_reason:
+            return obj.freeze_reason
+        return None
 
     def validate(self, attrs):
         request = self.context.get('request')
