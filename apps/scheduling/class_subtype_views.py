@@ -19,7 +19,14 @@ class ClassSubtypeSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'slug', 'package_count', 'class_count', 'created_at', 'updated_at']
 
     def get_package_count(self, obj):
-        return obj.package_types.filter(is_active=True).count()
+        from django.db.models import Q
+        from apps.scheduling.models import PackageType
+        return PackageType.all_objects.filter(
+            tenant=obj.tenant,
+            is_active=True,
+        ).filter(
+            Q(class_subtype=obj) | Q(subtype_credits__class_subtype=obj)
+        ).distinct().count()
 
     def get_class_count(self, obj):
         return obj.class_templates.count()

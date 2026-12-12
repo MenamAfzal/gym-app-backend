@@ -7,6 +7,7 @@ from .models import (
     Location, Room, SpotType, RoomLayout, Spot, StaffLocation, StaffAvailability, ClassSubtype, ClassTemplate,
     RecurrenceRule, ClassSession, Booking, Appointment, Waitlist,
     SubstituteRequest, PackageType, Package, PackageGrantSource, Payment, CancellationPolicy,
+    PackageTypeSubtypeCredit, PackageSubtypeBalance,
     StaffClientAssignment, FacilityAccessLog, ClientBookingPreference,
     Event, EventSession, EventEnrollment, TenantBookingSettings, FreeCreditGrant
 )
@@ -202,6 +203,10 @@ class StaffAvailabilitySerializer(serializers.ModelSerializer):
             if alias in data_copy and 'class_subtype' not in data_copy:
                 data_copy['class_subtype'] = data_copy.get(alias)
                 break
+        for alias in ('subtypes', 'class_subtypes', 'subtype_allocations'):
+            if alias in data_copy and 'subtype_credits' not in data_copy:
+                data_copy['subtype_credits'] = data_copy.get(alias)
+                break
 
         if 'slot_duration_minutes' not in data_copy or data_copy.get('slot_duration_minutes') in (None, ''):
             for alias in (
@@ -297,6 +302,10 @@ class ClassTemplateSerializer(serializers.ModelSerializer):
         for alias in ('class_subtype_id', 'subtype', 'subtype_id'):
             if alias in data_copy and 'class_subtype' not in data_copy:
                 data_copy['class_subtype'] = data_copy.get(alias)
+                break
+        for alias in ('subtypes', 'class_subtypes', 'subtype_allocations'):
+            if alias in data_copy and 'subtype_credits' not in data_copy:
+                data_copy['subtype_credits'] = data_copy.get(alias)
                 break
         return super().to_internal_value(data_copy)
 
@@ -607,6 +616,41 @@ class ClassSessionSerializer(serializers.ModelSerializer):
         return data
 
 
+class PackageTypeSubtypeCreditSerializer(serializers.ModelSerializer):
+    class_subtype = serializers.PrimaryKeyRelatedField(queryset=ClassSubtype.all_objects.all())
+    class_subtype_name = serializers.CharField(source='class_subtype.name', read_only=True)
+
+    class Meta:
+        model = PackageTypeSubtypeCredit
+        fields = ['id', 'class_subtype', 'class_subtype_name', 'credit_count']
+        read_only_fields = ['id', 'class_subtype_name']
+
+    def to_internal_value(self, data):
+        data_copy = dict(data) if not isinstance(data, dict) else data.copy()
+        for alias in ('class_subtype_id', 'subtype', 'subtype_id'):
+            if alias in data_copy and 'class_subtype' not in data_copy:
+                data_copy['class_subtype'] = data_copy.get(alias)
+                break
+        for alias in ('subtypes', 'class_subtypes', 'subtype_allocations'):
+            if alias in data_copy and 'subtype_credits' not in data_copy:
+                data_copy['subtype_credits'] = data_copy.get(alias)
+                break
+        for alias in ('credits', 'count', 'credits_count'):
+            if alias in data_copy and 'credit_count' not in data_copy:
+                data_copy['credit_count'] = data_copy.get(alias)
+                break
+        return super().to_internal_value(data_copy)
+
+
+class PackageSubtypeBalanceSerializer(serializers.ModelSerializer):
+    class_subtype_name = serializers.CharField(source='class_subtype.name', read_only=True)
+
+    class Meta:
+        model = PackageSubtypeBalance
+        fields = ['id', 'class_subtype', 'class_subtype_name', 'credits_remaining', 'total_credits_allocated']
+        read_only_fields = fields
+
+
 class PackageTypeSerializer(serializers.ModelSerializer):
     location = serializers.PrimaryKeyRelatedField(queryset=Location.all_objects.all())
     location_name = serializers.CharField(source='location.name', read_only=True)
@@ -614,6 +658,7 @@ class PackageTypeSerializer(serializers.ModelSerializer):
         queryset=ClassSubtype.all_objects.all(), required=False, allow_null=True
     )
     class_subtype_name = serializers.CharField(source='class_subtype.name', read_only=True, default=None)
+    subtype_credits = PackageTypeSubtypeCreditSerializer(many=True, required=False)
     currency = serializers.CharField(source='tenant.currency', read_only=True)
     subscriber_count = serializers.SerializerMethodField()
     billing_period_display = serializers.CharField(read_only=True)
@@ -622,7 +667,7 @@ class PackageTypeSerializer(serializers.ModelSerializer):
         model = PackageType
         fields = [
             'id', 'location', 'location_name', 'service_type',
-            'class_subtype', 'class_subtype_name',
+            'class_subtype', 'class_subtype_name', 'subtype_credits',
             'name', 'description', 'credit_count',
             'class_credits', 'appointment_credits', 'event_credits',
             'unlimited_classes', 'unlimited_appointments', 'unlimited_events',
@@ -673,6 +718,10 @@ class PackageTypeSerializer(serializers.ModelSerializer):
             if alias in data_copy and 'class_subtype' not in data_copy:
                 data_copy['class_subtype'] = data_copy.get(alias)
                 break
+        for alias in ('subtypes', 'class_subtypes', 'subtype_allocations'):
+            if alias in data_copy and 'subtype_credits' not in data_copy:
+                data_copy['subtype_credits'] = data_copy.get(alias)
+                break
 
         # Accept friendly aliases for custom_billing_interval ('days', 'weeks', 'months', 'years', or 'interval' / 'billing_interval')
         for alias in ('interval', 'billing_interval', 'custom_interval'):
@@ -715,6 +764,42 @@ class PackageTypeSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({
                     "class_subtype": "Class subtype can only be set on 'classes' packages or 'membership' plans."
                 })
+        subtype_credits = attrs.get('subtype_credits')
+        if subtype_credits is not None and len(subtype_credits) > 0:
+            if service_type not in (
+                PackageType.ServiceType.CLASSES,
+                PackageType.ServiceType.MEMBERSHIP,
+            ):
+                raise serializers.ValidationError({
+                    "subtype_credits": "Class subtypes can only be configured on 'classes' packages or 'membership' plans."
+                })
+            request = self.context.get('request')
+            tenant = getattr(request, 'tenant', None) or getattr(getattr(request, 'user', None), 'tenant', None)
+            seen_ids = set()
+            total_subtype_credits = 0
+            for item in subtype_credits:
+                st = item['class_subtype']
+                if tenant and st.tenant_id != tenant.id:
+                    raise serializers.ValidationError({
+                        "subtype_credits": f"Class subtype '{st.name}' does not belong to your gym."
+                    })
+                if st.id in seen_ids:
+                    raise serializers.ValidationError({
+                        "subtype_credits": f"Duplicate class subtype '{st.name}' in subtype_credits."
+                    })
+                seen_ids.add(st.id)
+                total_subtype_credits += int(item['credit_count'])
+
+            if service_type == PackageType.ServiceType.MEMBERSHIP:
+                attrs['class_credits'] = total_subtype_credits
+            else:
+                attrs['credit_count'] = total_subtype_credits
+
+            if len(subtype_credits) == 1:
+                attrs['class_subtype'] = subtype_credits[0]['class_subtype']
+            else:
+                attrs['class_subtype'] = None
+
         if service_type == PackageType.ServiceType.MEMBERSHIP:
             c_cr = attrs.get('class_credits', getattr(self.instance, 'class_credits', 0)) or 0
             a_cr = attrs.get('appointment_credits', getattr(self.instance, 'appointment_credits', 0)) or 0
@@ -769,15 +854,30 @@ class PackageTypeSerializer(serializers.ModelSerializer):
     def get_subscriber_count(self, obj):
         return obj.purchased_packages.filter(status='active').count()
 
+    def _save_subtype_credits(self, instance, subtype_credits_data):
+        if subtype_credits_data is None:
+            return
+        instance.subtype_credits.all().delete()
+        for item in subtype_credits_data:
+            PackageTypeSubtypeCredit.objects.create(
+                package_type=instance,
+                class_subtype=item['class_subtype'],
+                credit_count=item['credit_count'],
+            )
+
     def create(self, validated_data):
         from apps.payments.stripe_package_service import StripePackageService
+        subtype_credits_data = validated_data.pop('subtype_credits', None)
         instance = super().create(validated_data)
+        self._save_subtype_credits(instance, subtype_credits_data)
         StripePackageService.sync_package_to_stripe(instance)
         return instance
 
     def update(self, instance, validated_data):
         from apps.payments.stripe_package_service import StripePackageService
+        subtype_credits_data = validated_data.pop('subtype_credits', None)
         instance = super().update(instance, validated_data)
+        self._save_subtype_credits(instance, subtype_credits_data)
         StripePackageService.sync_package_to_stripe(instance, archive_existing=True)
         return instance
 
@@ -788,6 +888,7 @@ class PackageSerializer(serializers.ModelSerializer):
     service_type = serializers.CharField(source='package_type.service_type', read_only=True)
     class_subtype = serializers.UUIDField(source='package_type.class_subtype_id', read_only=True)
     class_subtype_name = serializers.CharField(source='package_type.class_subtype.name', read_only=True, default=None)
+    subtype_balances = PackageSubtypeBalanceSerializer(many=True, read_only=True)
     is_membership = serializers.BooleanField(read_only=True)
     unlimited_classes = serializers.BooleanField(source='package_type.unlimited_classes', read_only=True)
     unlimited_appointments = serializers.BooleanField(source='package_type.unlimited_appointments', read_only=True)
@@ -805,7 +906,7 @@ class PackageSerializer(serializers.ModelSerializer):
         model = Package
         fields = [
             'id', 'client', 'client_name', 'client_email', 'package_type',
-            'package_type_name', 'service_type', 'class_subtype', 'class_subtype_name', 'is_membership',
+            'package_type_name', 'service_type', 'class_subtype', 'class_subtype_name', 'subtype_balances', 'is_membership',
             'credits_remaining', 'total_credits_allocated',
             'class_credits_remaining', 'total_class_credits_allocated', 'unlimited_classes',
             'appointment_credits_remaining', 'total_appointment_credits_allocated', 'unlimited_appointments',

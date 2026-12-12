@@ -862,6 +862,15 @@ class ClientDetailedSchedulingSerializer(serializers.ModelSerializer):
             "price": str(p.price) if p.price is not None else str(p.package_type.price),
             "referral_discount_amount": str(getattr(p, 'referral_discount_amount', 0) or 0),
             "credits_remaining": p.credits_remaining,
+            "subtype_balances": [
+                {
+                    "class_subtype": str(sb.class_subtype_id),
+                    "class_subtype_name": sb.class_subtype.name,
+                    "credits_remaining": sb.credits_remaining,
+                    "total_credits_allocated": sb.total_credits_allocated,
+                }
+                for sb in p.subtype_balances.select_related('class_subtype').all()
+            ],
             "purchased_at": p.purchased_at.isoformat(),
             "expires_at": p.expires_at.isoformat(),
             "is_frozen": p.status == "frozen",

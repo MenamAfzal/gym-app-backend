@@ -1644,13 +1644,14 @@ class BookingViewSet(viewsets.ModelViewSet):
                     credits_remaining__gte=required_credits,
                     expires_at__gt=now,
                     package_type__location=session.template.location,
-                    package_type__service_type=PackageType.ServiceType.CLASSES,
-                    package_type__class_subtype__isnull=False,
+                ).filter(
+                    Q(package_type__class_subtype__isnull=False)
+                    | Q(subtype_balances__isnull=False)
                 ).exists()
                 if has_other_subtype_pkg:
-                    subtype_label = f"'{session_subtype.name}' " if session_subtype else ""
+                    subtype_label = f"the '{session_subtype.name}' class subtype" if session_subtype else "this class subtype"
                     return Response(
-                        {"detail": f"Your purchased class package is for a different class subtype and is not valid for {subtype_label}classes."},
+                        {"detail": f"Your purchased class package has no remaining credits for {subtype_label}."},
                         status=status.HTTP_400_BAD_REQUEST
                     )
                 has_other_service_pkg = Package.all_objects.filter(
@@ -1669,7 +1670,7 @@ class BookingViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_402_PAYMENT_REQUIRED
                 )
 
-            package.deduct_entitlement('classes', required_credits)
+            package.deduct_entitlement('classes', required_credits, class_subtype=session_subtype)
 
         is_guest = serializer.validated_data.get('is_guest', False)
 
@@ -1834,7 +1835,11 @@ class BookingViewSet(viewsets.ModelViewSet):
             elif booking.credit_source:
                 pkg = Package.all_objects.select_for_update().select_related('package_type').filter(id=booking.credit_source.id).first()
                 if pkg:
-                    pkg.refund_entitlement('classes', booking.credits_used)
+                    pkg.refund_entitlement(
+                        'classes',
+                        booking.credits_used,
+                        class_subtype=getattr(booking.session.template, 'class_subtype', None),
+                    )
 
         from .tasks import process_waitlist_promotion_job, notify_session_booking_activity
         process_waitlist_promotion_job.delay(str(session.id))
@@ -2146,7 +2151,11 @@ class WaitlistViewSet(viewsets.ModelViewSet):
                         {"detail": f"Insufficient credits or no active classes package/membership found. Requires {required_credits} credit(s)."},
                         status=status.HTTP_402_PAYMENT_REQUIRED,
                     )
-                package.deduct_entitlement('classes', required_credits)
+                package.deduct_entitlement(
+                    'classes',
+                    required_credits,
+                    class_subtype=getattr(session.template, 'class_subtype', None),
+                )
 
         if existing_booking:
             existing_booking.status = 'booked'
@@ -2891,7 +2900,7 @@ class PackageTypeViewSet(viewsets.ModelViewSet):
         return [IsOwnerOrManager()]
 
     def get_queryset(self):
-        qs = PackageType.objects.all()
+        qs = PackageType.objects.prefetch_related('subtype_credits__class_subtype')
         manager_loc_ids = PermissionService.get_manager_location_ids(self.request.user)
         if manager_loc_ids is not None:
             qs = qs.filter(location_id__in=manager_loc_ids)
@@ -2903,7 +2912,10 @@ class PackageTypeViewSet(viewsets.ModelViewSet):
             qs = qs.filter(service_type=service_type)
         class_subtype = self.request.query_params.get('class_subtype') or self.request.query_params.get('subtype')
         if class_subtype:
-            qs = qs.filter(class_subtype_id=class_subtype)
+            qs = qs.filter(
+                Q(class_subtype_id=class_subtype)
+                | Q(subtype_credits__class_subtype_id=class_subtype)
+            ).distinct()
         return qs
 
     @transaction.atomic
@@ -2999,7 +3011,7 @@ class PackageViewSet(viewsets.ModelViewSet):
         base_qs = Package.all_objects.filter(tenant=tenant) if tenant else Package.objects.all()
         qs = base_qs.select_related(
             'package_type', 'package_type__location', 'package_type__class_subtype', 'client', 'client__profile', 'assigned_by'
-        )
+        ).prefetch_related('subtype_balances__class_subtype')
         manager_loc_ids = PermissionService.get_manager_location_ids(self.request.user)
         if manager_loc_ids is not None:
             qs = qs.filter(package_type__location_id__in=manager_loc_ids)
@@ -3011,7 +3023,10 @@ class PackageViewSet(viewsets.ModelViewSet):
             qs = qs.filter(package_type__service_type=service_type)
         class_subtype = self.request.query_params.get('class_subtype') or self.request.query_params.get('subtype')
         if class_subtype:
-            qs = qs.filter(package_type__class_subtype_id=class_subtype)
+            qs = qs.filter(
+                Q(package_type__class_subtype_id=class_subtype)
+                | Q(subtype_balances__class_subtype_id=class_subtype)
+            ).distinct()
         return qs
 
     @action(detail=False, methods=['get'], url_path='my-active-packages')

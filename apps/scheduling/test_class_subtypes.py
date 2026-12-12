@@ -234,3 +234,117 @@ class ClassSubtypePackagesTestCase(TestCase):
         del_resp = self.owner_api.delete(f"/api/v1/scheduling/class-subtypes/{solo_id}/")
         self.assertEqual(del_resp.status_code, 204)
         self.assertEqual(self.owner_api.get(f"/api/v1/scheduling/class-subtypes/{solo_id}/").status_code, 404)
+
+    def test_multi_subtype_package_with_per_subtype_credits_deduct_refund_and_blocking(self):
+        solo = self.owner_api.post("/api/v1/scheduling/class-subtypes/", {"name": "Solo"}, format="json").data["id"]
+        semi = self.owner_api.post("/api/v1/scheduling/class-subtypes/", {"name": "Semi-Private"}, format="json").data["id"]
+        group = self.owner_api.post("/api/v1/scheduling/class-subtypes/", {"name": "Group"}, format="json").data["id"]
+
+        # Duplicate subtype rejected
+        dup_resp = self.owner_api.post(
+            "/api/v1/scheduling/package-types/",
+            {
+                "location": str(self.location.id),
+                "service_type": "classes",
+                "name": "Duplicate Subtype Pack",
+                "subtype_credits": [
+                    {"class_subtype": solo, "credit_count": 5},
+                    {"class_subtype": solo, "credit_count": 3},
+                ],
+                "price": "200.00",
+                "validity_days": 30,
+            },
+            format="json",
+        )
+        self.assertEqual(dup_resp.status_code, 400)
+
+        # Create ONE combo package: Solo = 10 credits, Semi-Private = 7 credits
+        combo_resp = self.owner_api.post(
+            "/api/v1/scheduling/package-types/",
+            {
+                "location": str(self.location.id),
+                "service_type": "classes",
+                "name": "Solo + Semi-Private Combo",
+                "subtype_credits": [
+                    {"class_subtype": solo, "credit_count": 10},
+                    {"class_subtype": semi, "credit_count": 7},
+                ],
+                "price": "250.00",
+                "validity_days": 30,
+                "billing_cycle": "monthly",
+            },
+            format="json",
+        )
+        self.assertEqual(combo_resp.status_code, 201, combo_resp.data)
+        self.assertEqual(combo_resp.data["credit_count"], 17)
+        self.assertEqual(len(combo_resp.data["subtype_credits"]), 2)
+        combo_type_id = combo_resp.data["id"]
+
+        # Filtering by either Solo or Semi-Private finds this combo package
+        for st_id in (solo, semi):
+            flt = self.owner_api.get(f"/api/v1/scheduling/package-types/?class_subtype={st_id}")
+            items = flt.data.get("results", flt.data) if isinstance(flt.data, dict) else flt.data
+            self.assertEqual([i["id"] for i in items], [combo_type_id])
+
+        # Assign combo package to client -> subtype_balances auto-seeded (10 Solo, 7 Semi-Private)
+        pkg = Package.all_objects.create(
+            tenant=self.tenant,
+            client=self.member,
+            package_type_id=combo_type_id,
+            credits_remaining=17,
+            expires_at=timezone.now() + timedelta(days=30),
+            status="active",
+        )
+        pkg_detail = self.owner_api.get(f"/api/v1/scheduling/packages/{pkg.id}/")
+        self.assertEqual(pkg_detail.status_code, 200)
+        bal_map = {b["class_subtype_name"]: b["credits_remaining"] for b in pkg_detail.data["subtype_balances"]}
+        self.assertEqual(bal_map, {"Solo": 10, "Semi-Private": 7})
+
+        # Create 3 class sessions: Solo, Semi-Private, and Group
+        t_solo = self.owner_api.post(
+            "/api/v1/scheduling/class-templates/",
+            {"location": str(self.location.id), "class_subtype": solo, "name": "Solo Class", "duration_min": 50, "default_capacity": 1},
+            format="json",
+        ).data["id"]
+        t_semi = self.owner_api.post(
+            "/api/v1/scheduling/class-templates/",
+            {"location": str(self.location.id), "class_subtype": semi, "name": "Semi Class", "duration_min": 50, "default_capacity": 4},
+            format="json",
+        ).data["id"]
+        t_group = self.owner_api.post(
+            "/api/v1/scheduling/class-templates/",
+            {"location": str(self.location.id), "class_subtype": group, "name": "Group Class", "duration_min": 50, "default_capacity": 12},
+            format="json",
+        ).data["id"]
+
+        start = timezone.now() + timedelta(days=3)
+        s_solo = ClassSession.all_objects.create(tenant=self.tenant, template_id=t_solo, room=self.room, staff=self.trainer, start_at=start, end_at=start + timedelta(minutes=50), capacity=1)
+        s_semi = ClassSession.all_objects.create(tenant=self.tenant, template_id=t_semi, room=self.room, staff=self.trainer, start_at=start + timedelta(hours=2), end_at=start + timedelta(hours=2, minutes=50), capacity=4)
+        s_group = ClassSession.all_objects.create(tenant=self.tenant, template_id=t_group, room=self.room, staff=self.trainer, start_at=start + timedelta(hours=4), end_at=start + timedelta(hours=4, minutes=50), capacity=12)
+
+        # Book Solo -> Solo 10->9, Semi-Private stays 7
+        b_solo = self.member_api.post("/api/v1/scheduling/bookings/", {"session": str(s_solo.id)}, format="json")
+        self.assertEqual(b_solo.status_code, 201, b_solo.data)
+        bal_map = {b["class_subtype_name"]: b["credits_remaining"] for b in self.owner_api.get(f"/api/v1/scheduling/packages/{pkg.id}/").data["subtype_balances"]}
+        self.assertEqual(bal_map, {"Solo": 9, "Semi-Private": 7})
+
+        # Book Semi-Private -> Semi-Private 7->6, Solo stays 9
+        b_semi = self.member_api.post("/api/v1/scheduling/bookings/", {"session": str(s_semi.id)}, format="json")
+        self.assertEqual(b_semi.status_code, 201, b_semi.data)
+        bal_map = {b["class_subtype_name"]: b["credits_remaining"] for b in self.owner_api.get(f"/api/v1/scheduling/packages/{pkg.id}/").data["subtype_balances"]}
+        self.assertEqual(bal_map, {"Solo": 9, "Semi-Private": 6})
+
+        # Book Group (not included in combo) -> blocked 400
+        b_group = self.member_api.post("/api/v1/scheduling/bookings/", {"session": str(s_group.id)}, format="json")
+        self.assertEqual(b_group.status_code, 400, b_group.data)
+
+        # Early cancel Solo -> Solo refunds 9->10, Semi-Private stays 6
+        self.assertEqual(self.member_api.delete(f"/api/v1/scheduling/bookings/{b_solo.data['id']}/").status_code, 200)
+        bal_map = {b["class_subtype_name"]: b["credits_remaining"] for b in self.owner_api.get(f"/api/v1/scheduling/packages/{pkg.id}/").data["subtype_balances"]}
+        self.assertEqual(bal_map, {"Solo": 10, "Semi-Private": 6})
+
+        # Renewal refill resets both back to 10 & 7
+        fields = pkg.refill_entitlements()
+        pkg.save(update_fields=fields)
+        bal_map = {b["class_subtype_name"]: b["credits_remaining"] for b in self.owner_api.get(f"/api/v1/scheduling/packages/{pkg.id}/").data["subtype_balances"]}
+        self.assertEqual(bal_map, {"Solo": 10, "Semi-Private": 7})

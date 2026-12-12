@@ -1071,20 +1071,37 @@ def find_entitled_package(*, client, category: str, required_credits: int = 1, l
     qs = qs.filter(entitlement_q)
 
     if cat in ('classes', 'sessions'):
+        from django.db.models import Exists, OuterRef
+        from .models import PackageSubtypeBalance
+
+        has_any_subtype_balance = Exists(
+            PackageSubtypeBalance.objects.filter(package_id=OuterRef('pk'))
+        )
+        qs = qs.annotate(_has_subtype_balances=has_any_subtype_balance)
+
         subtype_id = getattr(class_subtype, 'id', class_subtype)
         if subtype_id:
-            qs = qs.filter(
-                Q(package_type__class_subtype_id=subtype_id)
-                | Q(package_type__class_subtype__isnull=True)
+            has_matching_sub_bal = Exists(
+                PackageSubtypeBalance.objects.filter(
+                    package_id=OuterRef('pk'),
+                    class_subtype_id=subtype_id,
+                    credits_remaining__gte=required_credits,
+                )
+            )
+            qs = qs.annotate(_has_matching_sub_bal=has_matching_sub_bal).filter(
+                Q(_has_matching_sub_bal=True)
+                | Q(_has_subtype_balances=False, package_type__class_subtype_id=subtype_id)
+                | Q(_has_subtype_balances=False, package_type__class_subtype__isnull=True)
             ).annotate(
                 _subtype_priority=Case(
+                    When(_has_matching_sub_bal=True, then=Value(0)),
                     When(package_type__class_subtype_id=subtype_id, then=Value(0)),
                     default=Value(1),
                     output_field=IntegerField(),
                 )
             ).order_by('_subtype_priority', 'expires_at')
             return qs.first()
-        qs = qs.filter(package_type__class_subtype__isnull=True)
+        qs = qs.filter(_has_subtype_balances=False, package_type__class_subtype__isnull=True)
 
     return qs.order_by('expires_at').first()
 

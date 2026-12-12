@@ -652,7 +652,50 @@ class Package(UUIDMixin, TimestampMixin, TenantMixin):
             return getattr(self, rem_field, 0) >= required
         return self.credits_remaining >= required
 
-    def deduct_entitlement(self, category: str, amount: int = 1, save: bool = True) -> None:
+    def initialize_subtype_balances(self) -> None:
+        """
+        Seeds per-subtype credit balances from PackageType.subtype_credits when a multi-subtype
+        package is purchased/assigned.
+        """
+        if not self.package_type_id:
+            return
+        plan_subtypes = list(self.package_type.subtype_credits.all())
+        if not plan_subtypes:
+            return
+        for sc in plan_subtypes:
+            PackageSubtypeBalance.objects.update_or_create(
+                package=self,
+                class_subtype=sc.class_subtype,
+                defaults={
+                    'credits_remaining': sc.credit_count,
+                    'total_credits_allocated': sc.credit_count,
+                },
+            )
+
+    def deduct_entitlement(self, category: str, amount: int = 1, class_subtype=None, save: bool = True) -> None:
+        cat = (category or '').strip().lower()
+        if cat in ('classes', 'sessions') and class_subtype is not None:
+            subtype_id = getattr(class_subtype, 'id', class_subtype)
+            sub_bal = self.subtype_balances.select_for_update().filter(class_subtype_id=subtype_id).first()
+            if sub_bal is not None:
+                if not (self.is_membership and self.package_type.unlimited_classes):
+                    sub_bal.credits_remaining = max(0, sub_bal.credits_remaining - amount)
+                    sub_bal.save(update_fields=['credits_remaining', 'updated_at'])
+                    if self.is_membership:
+                        self.class_credits_remaining = max(0, (self.class_credits_remaining or 0) - amount)
+                        self.credits_remaining = (
+                            (self.class_credits_remaining or 0)
+                            + (self.appointment_credits_remaining or 0)
+                            + (self.event_credits_remaining or 0)
+                        )
+                        if save:
+                            self.save(update_fields=['class_credits_remaining', 'credits_remaining'])
+                    else:
+                        self.credits_remaining = max(0, (self.credits_remaining or 0) - amount)
+                        if save:
+                            self.save(update_fields=['credits_remaining'])
+                return
+
         if self.is_membership:
             rem_field, unlim_field = self._entitlement_fields(category)
             if unlim_field and getattr(self.package_type, unlim_field, False):
@@ -671,7 +714,30 @@ class Package(UUIDMixin, TimestampMixin, TenantMixin):
         if save:
             self.save(update_fields=['credits_remaining'])
 
-    def refund_entitlement(self, category: str, amount: int = 1, save: bool = True) -> None:
+    def refund_entitlement(self, category: str, amount: int = 1, class_subtype=None, save: bool = True) -> None:
+        cat = (category or '').strip().lower()
+        if cat in ('classes', 'sessions') and class_subtype is not None:
+            subtype_id = getattr(class_subtype, 'id', class_subtype)
+            sub_bal = self.subtype_balances.select_for_update().filter(class_subtype_id=subtype_id).first()
+            if sub_bal is not None:
+                if not (self.is_membership and self.package_type.unlimited_classes):
+                    sub_bal.credits_remaining += amount
+                    sub_bal.save(update_fields=['credits_remaining', 'updated_at'])
+                    if self.is_membership:
+                        self.class_credits_remaining = (self.class_credits_remaining or 0) + amount
+                        self.credits_remaining = (
+                            (self.class_credits_remaining or 0)
+                            + (self.appointment_credits_remaining or 0)
+                            + (self.event_credits_remaining or 0)
+                        )
+                        if save:
+                            self.save(update_fields=['class_credits_remaining', 'credits_remaining'])
+                    else:
+                        self.credits_remaining = (self.credits_remaining or 0) + amount
+                        if save:
+                            self.save(update_fields=['credits_remaining'])
+                return
+
         if self.is_membership:
             rem_field, unlim_field = self._entitlement_fields(category)
             if unlim_field and getattr(self.package_type, unlim_field, False):
@@ -691,7 +757,8 @@ class Package(UUIDMixin, TimestampMixin, TenantMixin):
             self.save(update_fields=['credits_remaining'])
 
     def refill_entitlements(self) -> list:
-        """Refills all credit allowances from package_type (used on recurring billing renewals)."""
+        """Refills all credit allowances (including per-subtype balances) from package_type on renewal."""
+        self.initialize_subtype_balances()
         if self.is_membership:
             self.class_credits_remaining = self.package_type.class_credits or 0
             self.appointment_credits_remaining = self.package_type.appointment_credits or 0
@@ -750,6 +817,8 @@ class Package(UUIDMixin, TimestampMixin, TenantMixin):
             elif self.package_type_id and hasattr(self.package_type, 'credit_count'):
                 self.total_credits_allocated = self.package_type.credit_count
         super().save(*args, **kwargs)
+        if is_new and self.package_type_id:
+            self.initialize_subtype_balances()
 
     def __str__(self):
         return f"{self.package_type.name} for {self.client.email} ({self.credits_remaining} left)"
@@ -768,6 +837,58 @@ class Package(UUIDMixin, TimestampMixin, TenantMixin):
             self.credits_remaining > 0 and
             self.expires_at.date() >= target_d
         )
+
+
+class PackageTypeSubtypeCredit(UUIDMixin, TimestampMixin):
+    """
+    Per-subtype credit allowance configured on a PackageType
+    (e.g., Solo: 10 credits, Semi-Private: 7 credits within one package).
+    """
+    package_type = models.ForeignKey(
+        PackageType, on_delete=models.CASCADE, related_name='subtype_credits'
+    )
+    class_subtype = models.ForeignKey(
+        ClassSubtype, on_delete=models.CASCADE, related_name='package_type_credits'
+    )
+    credit_count = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+
+    class Meta:
+        ordering = ['class_subtype__name']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['package_type', 'class_subtype'],
+                name='unique_pkgtype_class_subtype',
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.package_type.name} -> {self.class_subtype.name}: {self.credit_count}"
+
+
+class PackageSubtypeBalance(UUIDMixin, TimestampMixin):
+    """
+    Tracks remaining & allocated credits per ClassSubtype on a client's purchased Package.
+    """
+    package = models.ForeignKey(
+        Package, on_delete=models.CASCADE, related_name='subtype_balances'
+    )
+    class_subtype = models.ForeignKey(
+        ClassSubtype, on_delete=models.CASCADE, related_name='package_balances'
+    )
+    credits_remaining = models.PositiveIntegerField(default=0)
+    total_credits_allocated = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['class_subtype__name']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['package', 'class_subtype'],
+                name='unique_pkg_class_subtype_balance',
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.package_id} -> {self.class_subtype.name}: {self.credits_remaining}/{self.total_credits_allocated}"
 
 
 class Booking(UUIDMixin, TimestampMixin, TenantMixin):
