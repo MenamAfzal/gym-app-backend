@@ -4138,13 +4138,13 @@ class FreeCreditGrantViewSet(viewsets.ModelViewSet):
 
         created_grants = []
         for item in validated['grants']:
-            loc = item.get('location', default_location)
+            loc = item.get('location') or default_location
             if manager_loc_ids is not None and loc and loc.id not in manager_loc_ids:
                 return Response(
                     {"detail": "You do not have permission to grant free credits for this location."},
                     status=status.HTTP_403_FORBIDDEN,
                 )
-            grant = FreeCreditGrant.objects.create(
+            grant = FreeCreditGrant.all_objects.create(
                 tenant=tenant,
                 client=client,
                 location=loc,

@@ -2189,7 +2189,11 @@ class FreeCreditGrantCreateSerializer(serializers.Serializer):
     def validate(self, data):
         client = data['client']
         request = self.context.get('request')
-        tenant = getattr(request, 'tenant', None) if request else None
+        tenant = (
+            getattr(request, 'tenant', None)
+            or getattr(getattr(request, 'user', None), 'tenant', None)
+            or getattr(client, 'tenant', None)
+        )
         if tenant and client.tenant_id != tenant.id:
             raise serializers.ValidationError({"client": "Target client does not belong to your gym."})
         if client.role != UserRole.CLIENT:
@@ -2197,15 +2201,28 @@ class FreeCreditGrantCreateSerializer(serializers.Serializer):
         if not client.is_active:
             raise serializers.ValidationError({"client": "Cannot grant free credits to an inactive client."})
 
+        top_location = data.get('location')
+        if top_location is not None and tenant and top_location.tenant_id != tenant.id:
+            raise serializers.ValidationError({"location": "Selected location does not belong to your gym."})
+
         grants = data.get('grants')
         if not grants:
             single_item = {
-                k: data[k] for k in ('categories', 'category', 'credits', 'validity_days', 'expires_at', 'limitations', 'location')
+                k: data[k] for k in ('categories', 'category', 'credits', 'validity_days', 'expires_at', 'limitations')
                 if k in data
             }
+            if top_location is not None:
+                single_item['location'] = top_location.pk
             item_ser = FreeCreditGrantItemSerializer(data=single_item)
             item_ser.is_valid(raise_exception=True)
-            data['grants'] = [item_ser.validated_data]
+            validated_item = dict(item_ser.validated_data)
+            validated_item['location'] = top_location
+            data['grants'] = [validated_item]
+        else:
+            for item in grants:
+                item_loc = item.get('location')
+                if item_loc is not None and tenant and item_loc.tenant_id != tenant.id:
+                    raise serializers.ValidationError({"location": "Selected location does not belong to your gym."})
         return data
 
         
