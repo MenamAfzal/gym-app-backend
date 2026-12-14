@@ -625,7 +625,10 @@ class TenantBillingSubscriptionCancelView(APIView):
         user = request.user
         if user.role == UserRole.GYM_MANAGER:
             from apps.users.permission_service import PermissionService
-            if not PermissionService.has_permission(user, 'payments', 'subscriptions', 'edit'):
+            if not (
+                PermissionService.has_permission(user, 'payments', 'subscriptions', 'edit')
+                or PermissionService.has_permission(user, 'payments', 'billing', 'edit')
+            ):
                 return Response(
                     {"error": "You do not have permission to cancel subscriptions."},
                     status=status.HTTP_403_FORBIDDEN,
@@ -846,7 +849,10 @@ class CreateCheckoutSessionView(APIView):
 
         if user.role == UserRole.GYM_MANAGER:
             from apps.users.permission_service import PermissionService
-            if not PermissionService.has_permission(user, 'payments', 'subscriptions', 'edit'):
+            if not (
+                PermissionService.has_permission(user, 'payments', 'subscriptions', 'edit')
+                or PermissionService.has_permission(user, 'payments', 'billing', 'edit')
+            ):
                 return Response(
                     {"error": "You do not have permission to initiate a subscription checkout."},
                     status=status.HTTP_403_FORBIDDEN,
@@ -1140,6 +1146,10 @@ class PackageCancelView(APIView):
 
     def post(self, request, package_id):
         user = request.user
+        if user.role == UserRole.GYM_MANAGER:
+            from apps.users.permission_service import PermissionService
+            if not PermissionService.has_permission(user, 'scheduling', 'packages', 'cancel'):
+                return Response({"error": "You do not have permission to cancel packages."}, status=status.HTTP_403_FORBIDDEN)
         is_staff_actor = user.role in [
             UserRole.GYM_OWNER, UserRole.GYM_MANAGER, UserRole.FRONT_DESK, UserRole.PLATFORM_ADMIN
         ] or user.is_superuser
@@ -1187,6 +1197,10 @@ class PackageFreezeView(APIView):
 
     def post(self, request, package_id):
         user = request.user
+        if user.role == UserRole.GYM_MANAGER:
+            from apps.users.permission_service import PermissionService
+            if not PermissionService.has_permission(user, 'scheduling', 'packages', 'freeze'):
+                return Response({"error": "You do not have permission to freeze packages."}, status=status.HTTP_403_FORBIDDEN)
         if user.role not in [UserRole.GYM_OWNER, UserRole.GYM_MANAGER, UserRole.FRONT_DESK, UserRole.PLATFORM_ADMIN] and not user.is_superuser:
             return Response({"error": "Only gym staff or owners can freeze memberships."}, status=status.HTTP_403_FORBIDDEN)
 
@@ -1240,6 +1254,10 @@ class PackageUnfreezeView(APIView):
 
     def post(self, request, package_id):
         user = request.user
+        if user.role == UserRole.GYM_MANAGER:
+            from apps.users.permission_service import PermissionService
+            if not PermissionService.has_permission(user, 'scheduling', 'packages', 'unfreeze'):
+                return Response({"error": "You do not have permission to unfreeze packages."}, status=status.HTTP_403_FORBIDDEN)
         if user.role not in [UserRole.GYM_OWNER, UserRole.GYM_MANAGER, UserRole.FRONT_DESK, UserRole.PLATFORM_ADMIN] and not user.is_superuser:
             return Response({"error": "Only gym staff or owners can unfreeze memberships."}, status=status.HTTP_403_FORBIDDEN)
 

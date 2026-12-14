@@ -55,8 +55,10 @@ class MembershipBreakdownReportView(APIView):
 
 
 class OperatingPerformanceReportView(APIView):
-    """Owner and business logins only."""
-    permission_classes = [IsAuthenticated, IsGymOwnerOnly]
+    """Owner and manager logins only."""
+    permission_app = 'scheduling'
+    permission_resource = 'reports'
+    permission_classes = [IsAuthenticated, IsOwnerOrManager]
 
     def get(self, request):
         return Response(GymReportsService.operating_performance(
@@ -90,6 +92,8 @@ class TillHistoryReportView(APIView):
 
 class CancelledMembersReportView(APIView):
     """Owner and manager logins only."""
+    permission_app = 'scheduling'
+    permission_resource = 'reports'
     permission_classes = [IsAuthenticated, IsOwnerOrManager]
 
     def get(self, request):
@@ -185,6 +189,8 @@ class StockLevelsReportView(APIView):
 
 
 class PayrollReportView(APIView):
+    permission_app = 'scheduling'
+    permission_resource = 'reports'
     permission_classes = [IsAuthenticated, IsOwnerOrManager]
 
     def get(self, request):

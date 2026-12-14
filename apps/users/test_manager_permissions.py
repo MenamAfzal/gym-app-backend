@@ -100,7 +100,6 @@ class ManagerPermissionTests(TestCase):
         if hasattr(self.manager_a, '_cached_manager_policy'):
             delattr(self.manager_a, '_cached_manager_policy')
 
-        self.assertTrue(PermissionService.has_permission(self.manager_a, 'scheduling', 'classes', 'view'))
         self.assertTrue(PermissionService.has_permission(self.manager_a, 'scheduling', 'classes', 'create'))
         self.assertFalse(PermissionService.has_permission(self.manager_a, 'scheduling', 'classes', 'delete'))
         self.assertTrue(PermissionService.has_permission(self.manager_a, 'scheduling', 'events', 'roster'))
@@ -133,7 +132,7 @@ class ManagerPermissionTests(TestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertFalse(response.data['has_full_access'])
         self.assertIn('scheduling', response.data['permissions'])
-        self.assertEqual(response.data['permissions']['scheduling']['events'], ['view', 'create'])
+        self.assertEqual(response.data['permissions']['scheduling']['events'], ['create'])
 
     def test_cross_tenant_owner_cannot_modify_other_manager(self):
         self.client.force_authenticate(user=self.owner_a)

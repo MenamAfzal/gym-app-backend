@@ -157,19 +157,21 @@ class ManagerPermissionScenariosTests(TestCase):
         self.assertEqual(res_wl_still_blocked.status_code, status.HTTP_403_FORBIDDEN)
 
     def test_issue_3_support(self):
-        # Manager without Support access cannot view tickets
+        # Manager can view support tickets by default, but cannot create without permission
         res_view = self.client.get('/api/v1/support/tickets/')
-        self.assertEqual(res_view.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(res_view.status_code, status.HTTP_200_OK)
+        ticket_payload = {'title': 'AC broken', 'description': 'Main studio AC is leaking', 'priority': 'high'}
+        res_create_blocked = self.client.post('/api/v1/support/tickets/', data=ticket_payload, format='json')
+        self.assertEqual(res_create_blocked.status_code, status.HTTP_403_FORBIDDEN)
 
-        # Assign full Support permissions
-        self.set_manager_perms({'support': {'tickets': ['view', 'create', 'edit', 'delete']}})
+        # Assign Support action permissions
+        self.set_manager_perms({'support': {'tickets': ['create', 'edit', 'delete']}})
 
         # Can view tickets
         res_view_ok = self.client.get('/api/v1/support/tickets/')
         self.assertEqual(res_view_ok.status_code, status.HTTP_200_OK)
 
         # Can create ticket
-        ticket_payload = {'title': 'AC broken', 'description': 'Main studio AC is leaking', 'priority': 'high'}
         res_create = self.client.post('/api/v1/support/tickets/', data=ticket_payload, format='json')
         self.assertEqual(res_create.status_code, status.HTTP_201_CREATED)
         ticket_id = res_create.data['id']
@@ -187,9 +189,9 @@ class ManagerPermissionScenariosTests(TestCase):
         self.assertEqual(res_del.status_code, status.HTTP_204_NO_CONTENT)
 
     def test_issue_4_waitlists(self):
-        # Manager without Waitlist permissions cannot view, create, or delete
+        # Manager can view waitlist by default, but cannot create without permission
         res_view = self.client.get('/api/v1/scheduling/waitlist/')
-        self.assertEqual(res_view.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(res_view.status_code, status.HTTP_200_OK)
 
         wl_payload = {'session': str(self.session.id), 'client': str(self.client_user.id)}
         res_create = self.client.post('/api/v1/scheduling/waitlist/', data=wl_payload, format='json')
@@ -237,9 +239,9 @@ class ManagerPermissionScenariosTests(TestCase):
         self.assertEqual(res_del.status_code, status.HTTP_204_NO_CONTENT)
 
     def test_issue_6_scheduling_and_sessions(self):
-        # Manager without view or create permissions cannot view or create sessions
+        # Manager can view sessions by default, but cannot create without permission
         res_view = self.client.get('/api/v1/scheduling/sessions/')
-        self.assertEqual(res_view.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(res_view.status_code, status.HTTP_200_OK)
 
         now = timezone.now()
         session_payload = {
@@ -295,12 +297,12 @@ class ManagerPermissionScenariosTests(TestCase):
             is_free=True
         )
 
-        # Manager has View, Create, Edit permissions for Events, but NOT Roster or Check-in
-        self.set_manager_perms({'scheduling': {'events': ['view', 'create', 'edit']}})
+        # Manager has Create, Edit permissions for Events, but NOT Roster or Check-in
+        self.set_manager_perms({'scheduling': {'events': ['create', 'edit']}})
 
-        # Roster view/action blocked
+        # Roster GET is allowed by default, while enrolling & check-in remain blocked
         res_roster = self.client.get(f'/api/v1/scheduling/workshops/{event.id}/roster/')
-        self.assertEqual(res_roster.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(res_roster.status_code, status.HTTP_200_OK)
 
         # Enrolling client onto roster blocked
         res_enroll = self.client.post(f'/api/v1/scheduling/workshops/{event.id}/enroll/', data={
@@ -365,17 +367,17 @@ class ManagerPermissionScenariosTests(TestCase):
         self.assertEqual(res_del_ok.status_code, status.HTTP_204_NO_CONTENT)
 
     def test_issue_9_booking_settings(self):
-        # Manager with Classes Edit permission alone CANNOT access booking settings
+        # Manager can read booking settings by default, but CANNOT edit without booking_settings.edit
         self.set_manager_perms({'scheduling': {'classes': ['edit']}})
 
         res_get = self.client.get('/api/v1/scheduling/booking-settings/')
-        self.assertEqual(res_get.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(res_get.status_code, status.HTTP_200_OK)
 
         res_patch = self.client.patch('/api/v1/scheduling/booking-settings/', data={'cancellation_window_hours': 6}, format='json')
         self.assertEqual(res_patch.status_code, status.HTTP_403_FORBIDDEN)
 
-        # Assign Booking Settings permissions
-        self.set_manager_perms({'scheduling': {'booking_settings': ['view', 'edit']}})
+        # Assign Booking Settings edit permission
+        self.set_manager_perms({'scheduling': {'booking_settings': ['edit']}})
 
         res_get_ok = self.client.get('/api/v1/scheduling/booking-settings/')
         self.assertEqual(res_get_ok.status_code, status.HTTP_200_OK)

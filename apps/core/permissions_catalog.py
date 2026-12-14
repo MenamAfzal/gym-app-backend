@@ -4,67 +4,63 @@ PERMISSION_CATALOG = {
         'resources': {
             'locations': {
                 'label': 'Locations',
-                'actions': ['view', 'create', 'edit', 'delete']
+                'actions': ['create', 'edit', 'delete']
             },
             'classes': {
                 'label': 'Classes & Templates',
-                'actions': ['view', 'create', 'edit', 'delete']
+                'actions': ['create', 'edit', 'delete']
             },
             'sessions': {
                 'label': 'Class Sessions',
-                'actions': ['view', 'create', 'edit', 'delete', 'cancel_session']
+                'actions': ['create', 'edit', 'delete', 'cancel_session']
             },
             'events': {
                 'label': 'Workshops & Events',
-                'actions': ['view', 'create', 'edit', 'delete', 'cancel_event', 'roster', 'check_in']
+                'actions': ['create', 'edit', 'delete', 'cancel_event', 'roster', 'check_in']
             },
             'rooms': {
                 'label': 'Rooms & Layouts',
-                'actions': ['view', 'create', 'edit', 'delete']
+                'actions': ['create', 'edit', 'delete']
             },
             'spot_types': {
                 'label': 'Spot Types',
-                'actions': ['view', 'create', 'edit', 'delete']
+                'actions': ['create', 'edit', 'delete']
             },
             'packages': {
                 'label': 'Packages & Passes',
-                'actions': ['view', 'create', 'edit', 'delete']
+                'actions': ['create', 'edit', 'delete', 'freeze', 'unfreeze', 'cancel']
             },
             'bookings': {
                 'label': 'Bookings',
-                'actions': ['view', 'create', 'edit', 'delete', 'check_in']
+                'actions': ['create', 'edit', 'delete', 'check_in']
             },
             'appointments': {
                 'label': 'Appointments',
-                'actions': ['view', 'create', 'edit', 'delete']
+                'actions': ['create', 'edit', 'delete']
             },
             'waitlist': {
                 'label': 'Waitlist',
-                'actions': ['view', 'create', 'edit', 'delete']
+                'actions': ['create', 'edit', 'delete']
             },
             'substitutes': {
                 'label': 'Substitutes',
-                'actions': ['view', 'create', 'edit', 'delete']
+                'actions': ['create', 'edit', 'delete']
             },
             'staff_availability': {
                 'label': 'Staff Availability',
-                'actions': ['view', 'create', 'edit', 'delete']
+                'actions': ['create', 'edit', 'delete']
             },
             'facility_access': {
                 'label': 'Facility Access & Check-ins',
-                'actions': ['view', 'create', 'check_out']
+                'actions': ['create', 'check_out']
             },
             'staff_assignments': {
                 'label': 'Staff Client Assignments',
-                'actions': ['view', 'create', 'edit', 'delete']
-            },
-            'reports': {
-                'label': 'Reports & Utilization',
-                'actions': ['view']
+                'actions': ['create', 'edit', 'delete']
             },
             'booking_settings': {
                 'label': 'Booking Settings',
-                'actions': ['view', 'edit']
+                'actions': ['edit']
             }
         }
     },
@@ -102,7 +98,7 @@ PERMISSION_CATALOG = {
             },
             'subscriptions': {
                 'label': 'Subscriptions',
-                'actions': ['view', 'edit']
+                'actions': ['edit']
             },
             'refunds': {
                 'label': 'Refunds',
@@ -118,7 +114,7 @@ PERMISSION_CATALOG = {
             },
             'billing': {
                 'label': 'SaaS Subscription & Billing',
-                'actions': ['view', 'edit']
+                'actions': ['edit']
             }
         }
     },
@@ -261,7 +257,7 @@ PERMISSION_CATALOG = {
         'resources': {
             'tickets': {
                 'label': 'Tickets',
-                'actions': ['view', 'create', 'edit', 'delete']
+                'actions': ['create', 'edit', 'delete']
             }
         }
     },
@@ -270,11 +266,11 @@ PERMISSION_CATALOG = {
         'resources': {
             'staff': {
                 'label': 'Staff Members',
-                'actions': ['view', 'create', 'edit', 'delete']
+                'actions': ['create', 'edit', 'delete']
             },
             'clients': {
                 'label': 'Clients Directory',
-                'actions': ['view', 'create', 'edit', 'delete']
+                'actions': ['create', 'edit', 'delete']
             },
             'staff_requests': {
                 'label': 'Staff Registration Requests',

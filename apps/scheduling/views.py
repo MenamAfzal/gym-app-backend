@@ -3524,11 +3524,6 @@ class TenantBookingSettingsView(APIView):
         return False
 
     def get(self, request):
-        user = request.user
-        if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
-            from apps.users.permission_service import PermissionService
-            if not PermissionService.has_permission(user, 'scheduling', 'booking_settings', 'view'):
-                return Response({"detail": "You do not have permission to view booking settings."}, status=status.HTTP_403_FORBIDDEN)
         tenant = self._get_tenant(request)
         settings_obj = TenantBookingSettings.get_or_create_for_tenant(tenant)
         serializer = TenantBookingSettingsSerializer(settings_obj)
@@ -3803,15 +3798,8 @@ class EventViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'], url_path='roster')
     def roster(self, request, pk=None):
         """
-        Retrieve attendee roster for staff / instructors.
+        Retrieve attendee roster for staff / instructors / gym managers.
         """
-        if getattr(request.user, 'role', None) == UserRole.GYM_MANAGER:
-            from apps.users.permission_service import PermissionService
-            if not PermissionService.has_permission(request.user, 'scheduling', 'events', 'roster'):
-                return Response(
-                    {"detail": "You do not have permission to view the roster."},
-                    status=status.HTTP_403_FORBIDDEN
-                )
 
         event = self.get_object()
         enrollments = EventEnrollment.all_objects.filter(event=event).select_related('client', 'client__profile').prefetch_related('attended_sessions')

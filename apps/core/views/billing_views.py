@@ -17,9 +17,10 @@ class IsGymOwnerOrManager(permissions.BasePermission):
         if request.user.role in [UserRole.GYM_OWNER, UserRole.PLATFORM_ADMIN] or request.user.is_superuser:
             return True
         if request.user.role == UserRole.GYM_MANAGER:
+            if request.method in permissions.SAFE_METHODS:
+                return True
             from apps.users.permission_service import PermissionService
-            required_action = 'view' if request.method in permissions.SAFE_METHODS else 'edit'
-            return PermissionService.has_permission(request.user, 'payments', 'billing', required_action)
+            return PermissionService.has_permission(request.user, 'payments', 'billing', 'edit')
         return False
 
 # Backward compatibility alias

@@ -14,6 +14,7 @@ SCHEDULING_RESOURCE_MAP = {
     'locations': 'locations',
     'staff-location': 'locations',
     'class-template': 'classes',
+    'class-subtype': 'classes',
     'recurrence-rule': 'classes',
     'modality': 'classes',
     'modalities': 'classes',
@@ -28,6 +29,9 @@ SCHEDULING_RESOURCE_MAP = {
     'spot-type': 'spot_types',
     'package-type': 'packages',
     'package': 'packages',
+    'membership-plan': 'packages',
+    'client-membership': 'packages',
+    'free-credit': 'packages',
     'booking': 'bookings',
     'waitlist': 'waitlist',
     'substitute-request': 'substitutes',
@@ -62,6 +66,8 @@ SCHEDULING_ACTION_MAP = {
     'bulk_assign': 'create',
     'stats': 'view',
     'fill_rate': 'view',
+    'eligible_substitutes': 'view',
+    'availability': 'view',
     'roster': 'roster',
     'enroll': 'roster',
     'accept': 'edit',
@@ -102,6 +108,12 @@ class IsOwnerOrManager(permissions.BasePermission):
             if not action and hasattr(request, 'method'):
                 action = 'view' if request.method in ['GET', 'HEAD', 'OPTIONS'] else 'edit'
             resolved_action = SCHEDULING_ACTION_MAP.get(action, action or 'view')
+            # Allow default read/list/detail GET APIs for gym managers in scheduling & staff_users (staff/clients)
+            if request.method in permissions.SAFE_METHODS and (
+                (app == 'scheduling' and resolved_action in ('view', 'roster'))
+                or (app == 'staff_users' and resource in ('staff', 'clients') and resolved_action == 'view')
+            ):
+                return True
             return PermissionService.has_permission(user, app, resource, resolved_action)
         return False
 
@@ -142,8 +154,12 @@ class IsFrontDeskOrAdmin(permissions.BasePermission):
             basename = getattr(view, 'basename', '')
             view_name = view.__class__.__name__.lower()
             if 'report' in basename or 'report' in view_name:
+                if request.method in permissions.SAFE_METHODS:
+                    return True
                 return PermissionService.has_permission(user, 'scheduling', 'reports', 'view')
             if 'facility' in basename or 'facility' in view_name:
+                if request.method in permissions.SAFE_METHODS:
+                    return True
                 action = getattr(view, 'action', None)
                 if not action and hasattr(request, 'method'):
                     action = 'view' if request.method in permissions.SAFE_METHODS else 'create'

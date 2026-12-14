@@ -23,20 +23,20 @@ class TenantTicketPermission(permissions.BasePermission):
         if user.is_staff or user.is_superuser or getattr(user, 'role', None) in [UserRole.GYM_OWNER, UserRole.PLATFORM_ADMIN]:
             return True
         if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
+            if request.method in permissions.SAFE_METHODS:
+                return True
             from apps.users.permission_service import PermissionService
             action = getattr(view, 'action', None)
             if not action and hasattr(request, 'method'):
-                action = 'view' if request.method in ['GET', 'HEAD', 'OPTIONS'] else 'create' if request.method == 'POST' else 'edit'
+                action = 'create' if request.method == 'POST' else 'delete' if request.method == 'DELETE' else 'edit'
             action_map = {
-                'list': 'view',
-                'retrieve': 'view',
                 'create': 'create',
                 'add_comment': 'create',
                 'update': 'edit',
                 'partial_update': 'edit',
                 'destroy': 'delete',
             }
-            required_action = action_map.get(action, 'view')
+            required_action = action_map.get(action, 'edit')
             return PermissionService.has_permission(user, 'support', 'tickets', required_action)
         return False
 

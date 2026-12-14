@@ -215,8 +215,19 @@ class TenantBillingPaymentsView(APIView):
         return Response(_serialize_payments_grouped(qs), status=status.HTTP_200_OK)
 
 
+class CanRequestBillingRefund(IsGymOwnerOrPlatformAdmin):
+    def has_permission(self, request, view):
+        if super().has_permission(request, view):
+            return True
+        user = getattr(request, 'user', None)
+        if user and user.is_authenticated and getattr(user, 'role', None) == 'gym_manager':
+            from apps.users.permission_service import PermissionService
+            return PermissionService.has_permission(user, 'payments', 'refunds', 'create')
+        return False
+
+
 class TenantBillingRefundRequestCreateView(APIView):
-    permission_classes = [IsGymOwnerOrPlatformAdmin]
+    permission_classes = [CanRequestBillingRefund]
 
     def post(self, request, payment_id):
         tenant = _resolve_tenant(request)

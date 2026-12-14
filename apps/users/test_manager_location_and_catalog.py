@@ -37,7 +37,7 @@ class ManagerLocationAndCatalogTestCase(TestCase):
     def test_permission_catalog_contains_all_new_and_owner_endpoints(self):
         """Ensure all required endpoints exist in the permission catalog and can be assigned."""
         expected_modules = {
-            'scheduling': ['locations', 'classes', 'sessions', 'events', 'rooms', 'spot_types', 'packages', 'bookings', 'appointments', 'waitlist', 'substitutes', 'staff_availability', 'facility_access', 'staff_assignments', 'reports', 'booking_settings'],
+            'scheduling': ['locations', 'classes', 'sessions', 'events', 'rooms', 'spot_types', 'packages', 'bookings', 'appointments', 'waitlist', 'substitutes', 'staff_availability', 'facility_access', 'staff_assignments', 'booking_settings'],
             'staff_users': ['clients', 'staff', 'staff_requests'],
             'workout': ['workouts', 'exercises', 'workout_logs', 'playlists', 'assignments'],
             'payments': ['payouts', 'billing'],
@@ -58,7 +58,7 @@ class ManagerLocationAndCatalogTestCase(TestCase):
             'scheduling': {
                 'appointments': ['view', 'create', 'edit', 'delete'],
                 'facility_access': ['view', 'log_access'],
-                'reports': ['view'],
+                'packages': ['create', 'edit', 'delete', 'freeze', 'unfreeze', 'cancel'],
             },
             'payments': {
                 'billing': ['view', 'edit'],
@@ -73,8 +73,9 @@ class ManagerLocationAndCatalogTestCase(TestCase):
             }
         }
         sanitized = sanitize_permissions(custom_perms)
-        self.assertEqual(sanitized['scheduling']['appointments'], ['view', 'create', 'edit', 'delete'])
-        self.assertEqual(sanitized['payments']['billing'], ['view', 'edit'])
+        self.assertEqual(sanitized['scheduling']['appointments'], ['create', 'edit', 'delete'])
+        self.assertEqual(sanitized['scheduling']['packages'], ['create', 'edit', 'delete', 'freeze', 'unfreeze', 'cancel'])
+        self.assertEqual(sanitized['payments']['billing'], ['edit'])
         self.assertEqual(sanitized['rewards']['badges'], ['view', 'create'])
         self.assertEqual(sanitized['notifications']['settings'], ['view', 'edit'])
 
