@@ -741,6 +741,7 @@ def check_staff_availability_conflict(
         return
 
     # Case B: Deleting an existing availability slot (which was non-blackout)
+    # Booked appointments remain independent of working availability; only class-session coverage is checked.
     if action == 'delete' and current_instance:
         other_slots_qs = StaffAvailability.all_objects.filter(
             staff=staff,
@@ -750,26 +751,6 @@ def check_staff_availability_conflict(
             s for s in other_slots_qs
             if _locations_match(s.location_id, location_id)
         ]
-
-        for appt in appointments:
-            appt_start_dt = appt.start_at
-            appt_end_dt = appt.end_at if appt.end_at else (appt.start_at + timedelta(hours=1))
-            current_intervals = get_candidate_intervals_for_target_date(
-                current_instance.weekday_or_date, current_instance.start_time, current_instance.end_time, appt_start_dt.date()
-            )
-            if any(_interval_overlaps(appt_start_dt, appt_end_dt, s_dt, e_dt) for s_dt, e_dt in current_intervals):
-                other_intervals = []
-                for s in other_slots:
-                    if _locations_match(s.location_id, appt.location_id):
-                        other_intervals.extend(
-                            get_candidate_intervals_for_target_date(s.weekday_or_date, s.start_time, s.end_time, appt_start_dt.date())
-                        )
-                if not _intervals_cover_target(other_intervals, appt_start_dt, appt_end_dt):
-                    client_name = _get_client_name(appt.client)
-                    time_str = _format_time(appt.start_at)
-                    raise DRFValidationError({
-                        "detail": f"Cannot delete availability: You have an active appointment with {client_name} on {time_str}. Please cancel or reschedule the appointment first."
-                    })
 
         for session in class_sessions:
             sess_start_dt = session.start_at
@@ -794,6 +775,7 @@ def check_staff_availability_conflict(
         return
 
     # Case C: Updating an existing availability slot (modifying times, weekday, etc.)
+    # Booked appointments remain independent of working availability; only class-session coverage is checked.
     if action == 'update' and current_instance:
         other_slots_qs = StaffAvailability.all_objects.filter(
             staff=staff,
@@ -803,30 +785,6 @@ def check_staff_availability_conflict(
             s for s in other_slots_qs
             if _locations_match(s.location_id, location_id)
         ]
-
-        for appt in appointments:
-            appt_start_dt = appt.start_at
-            appt_end_dt = appt.end_at if appt.end_at else (appt.start_at + timedelta(hours=1))
-            old_intervals = get_candidate_intervals_for_target_date(
-                current_instance.weekday_or_date, current_instance.start_time, current_instance.end_time, appt_start_dt.date()
-            )
-            if any(_interval_overlaps(appt_start_dt, appt_end_dt, s_dt, e_dt) for s_dt, e_dt in old_intervals):
-                combined_intervals = []
-                if not is_blackout and _locations_match(location_id, appt.location_id):
-                    combined_intervals.extend(
-                        get_candidate_intervals_for_target_date(weekday_or_date, start_time, end_time, appt_start_dt.date())
-                    )
-                for s in other_slots:
-                    if _locations_match(s.location_id, appt.location_id):
-                        combined_intervals.extend(
-                            get_candidate_intervals_for_target_date(s.weekday_or_date, s.start_time, s.end_time, appt_start_dt.date())
-                        )
-                if not _intervals_cover_target(combined_intervals, appt_start_dt, appt_end_dt):
-                    client_name = _get_client_name(appt.client)
-                    time_str = _format_time(appt.start_at)
-                    raise DRFValidationError({
-                        "detail": f"Cannot update availability: You have an active appointment with {client_name} on {time_str}. Please cancel or reschedule the appointment first."
-                    })
 
         for session in class_sessions:
             sess_start_dt = session.start_at

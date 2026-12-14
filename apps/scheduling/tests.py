@@ -1890,18 +1890,51 @@ class StaffAvailabilityConflictTests(TestCase):
         res = self.client.post('/api/v1/scheduling/staff-availability/', payload, format='json', HTTP_X_TENANT_ID=str(self.tenant.id))
         self.assertEqual(res.status_code, 201)
 
-    def test_cannot_delete_availability_covering_active_appointment(self):
+    def test_can_delete_availability_covering_active_appointment_and_recreate_excludes_booked_slot(self):
         avail = StaffAvailability.objects.create(
             tenant=self.tenant,
             staff=self.trainer,
             weekday_or_date=str(self.target_date),
             start_time=time(9, 0),
-            end_time=time(17, 0),
+            end_time=time(13, 0),
+            slot_duration_minutes=60,
             is_blackout=False
         )
+        # Deleting availability succeeds even with an active appointment in that range
         res = self.client.delete(f'/api/v1/scheduling/staff-availability/{avail.id}/', HTTP_X_TENANT_ID=str(self.tenant.id))
-        self.assertEqual(res.status_code, 400)
-        self.assertIn("Cannot delete availability", res.data.get('detail', ''))
+        self.assertEqual(res.status_code, 204)
+
+        # Existing appointment remains completely intact
+        self.appointment.refresh_from_db()
+        self.assertEqual(self.appointment.status, 'scheduled')
+        self.assertEqual(self.appointment.start_at, self.appt_start)
+
+        # Recreating availability over the same range still excludes the 10:00-11:00 booked slot
+        res_recreate = self.client.post(
+            '/api/v1/scheduling/staff-availability/',
+            {
+                "staff": str(self.trainer.id),
+                "weekday_or_date": str(self.target_date),
+                "start_time": "09:00:00",
+                "end_time": "13:00:00",
+                "slot_duration_minutes": 60,
+                "is_blackout": False,
+            },
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_recreate.status_code, 201)
+
+        slots_res = self.client.get(
+            f'/api/v1/scheduling/appointments/availability/?provider={self.trainer.id}',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(slots_res.status_code, 200)
+        slot_starts = [s['start_at'] for s in slots_res.data['availability']]
+        self.assertNotIn(self.appt_start, slot_starts)
+        self.assertGreaterEqual(len(slot_starts), 1)
+        for s in slots_res.data['availability']:
+            self.assertFalse(s['start_at'] < self.appt_end and s['end_at'] > self.appt_start)
 
     def test_can_delete_availability_if_another_slot_covers_appointment(self):
         avail1 = StaffAvailability.objects.create(
@@ -1923,23 +1956,46 @@ class StaffAvailabilityConflictTests(TestCase):
         res = self.client.delete(f'/api/v1/scheduling/staff-availability/{avail1.id}/', HTTP_X_TENANT_ID=str(self.tenant.id))
         self.assertEqual(res.status_code, 204)
 
-    def test_cannot_shorten_availability_away_from_active_appointment(self):
+    def test_can_update_availability_with_active_appointment_and_booked_slot_stays_unavailable(self):
         avail = StaffAvailability.objects.create(
             tenant=self.tenant,
             staff=self.trainer,
             weekday_or_date=str(self.target_date),
             start_time=time(9, 0),
             end_time=time(17, 0),
+            slot_duration_minutes=60,
             is_blackout=False
         )
+        # 1. Updating availability to a range that still overlaps the appointment (09:00-13:00, 30-min slots) succeeds
+        res_overlap = self.client.patch(
+            f'/api/v1/scheduling/staff-availability/{avail.id}/',
+            {"end_time": "13:00:00", "slot_duration_minutes": 30},
+            format='json',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(res_overlap.status_code, 200)
+        self.appointment.refresh_from_db()
+        self.assertEqual(self.appointment.status, 'scheduled')
+
+        # Slots overlapping 10:00-11:00 (10:00 and 10:30) are excluded from generated 30-min slots
+        slots_res = self.client.get(
+            f'/api/v1/scheduling/appointments/availability/?provider={self.trainer.id}',
+            HTTP_X_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(slots_res.status_code, 200)
+        for s in slots_res.data['availability']:
+            self.assertFalse(s['start_at'] < self.appt_end and s['end_at'] > self.appt_start)
+
+        # 2. Shortening availability completely away from the appointment (12:00-17:00) also succeeds
         res = self.client.patch(
             f'/api/v1/scheduling/staff-availability/{avail.id}/',
             {"start_time": "12:00:00"},
             format='json',
             HTTP_X_TENANT_ID=str(self.tenant.id)
         )
-        self.assertEqual(res.status_code, 400)
-        self.assertIn("Cannot update availability", res.data.get('detail', ''))
+        self.assertEqual(res.status_code, 200)
+        self.appointment.refresh_from_db()
+        self.assertEqual(self.appointment.status, 'scheduled')
 
     def test_cancelled_appointment_does_not_block_blackout(self):
         self.appointment.status = 'cancelled'
