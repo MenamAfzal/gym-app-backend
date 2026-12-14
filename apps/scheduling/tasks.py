@@ -1018,46 +1018,62 @@ def run_no_show_marking_job():
     ).update(status='completed')
 
 
-def cancel_session_bookings_and_refund(session):
+def cancel_session_bookings_and_refund(session, refund_credits: bool = True):
     """
     Iterates through all active (non-cancelled) bookings for a cancelled class session,
-    updates their status to 'cancelled', and automatically refunds 1 credit back to each
-    client's package regardless of any 12-hour cancellation policy window.
+    updates their status to 'cancelled', and optionally refunds each booking's used
+    credits back to the client's package or free credit grant.
+    Returns (bookings_cancelled, bookings_refunded).
     """
+    bookings_cancelled = 0
+    bookings_refunded = 0
     with transaction.atomic():
-        bookings = Booking.objects.select_for_update().filter(
+        bookings = Booking.all_objects.select_for_update().filter(
             session=session
         ).exclude(status='cancelled')
 
         now = timezone.now()
+        class_subtype = getattr(getattr(session, 'template', None), 'class_subtype', None)
+
         for booking in bookings:
             booking.status = 'cancelled'
             booking.is_late_cancel = False
             booking.cancelled_at = now
             booking.cancellation_reason = 'Class session cancelled by facility'
             booking.save()
+            bookings_cancelled += 1
 
-            if booking.free_credit_grant_id:
-                from .services import refund_free_credit_grant
-                refund_free_credit_grant(booking.free_credit_grant_id, booking.credits_used or 1)
-            else:
-                pkg = None
-                if booking.credit_source_id:
-                    try:
-                        pkg = Package.objects.select_for_update().get(id=booking.credit_source_id)
-                    except Package.DoesNotExist:
-                        pkg = None
-
-                if not pkg:
-                    pkg = Package.objects.filter(
-                        client=booking.client,
-                        tenant=session.tenant
-                    ).order_by('-purchased_at').first()
-
-                if pkg:
-                    pkg.credits_remaining += 1
-                    pkg.save()
-                    logger.info(f"Refunded 1 credit to package {pkg.id} for client {booking.client.email}")
+            if refund_credits:
+                credits_to_refund = booking.credits_used or 1
+                if booking.free_credit_grant_id:
+                    from .services import refund_free_credit_grant
+                    refund_free_credit_grant(booking.free_credit_grant_id, credits_to_refund)
+                    bookings_refunded += 1
+                else:
+                    pkg = None
+                    if booking.credit_source_id:
+                        pkg = (
+                            Package.all_objects.select_for_update()
+                            .select_related('package_type')
+                            .filter(id=booking.credit_source_id)
+                            .first()
+                        )
+                    if not pkg:
+                        pkg = (
+                            Package.all_objects.select_for_update()
+                            .select_related('package_type')
+                            .filter(client=booking.client, tenant=session.tenant)
+                            .order_by('-purchased_at')
+                            .first()
+                        )
+                    if pkg:
+                        pkg.refund_entitlement(
+                            'classes',
+                            credits_to_refund,
+                            class_subtype=class_subtype,
+                        )
+                        bookings_refunded += 1
+                        logger.info(f"Refunded {credits_to_refund} credit(s) to package {pkg.id} for client {booking.client.email}")
 
             try:
                 from apps.notifications.services import NotificationService
@@ -1100,6 +1116,7 @@ def cancel_session_bookings_and_refund(session):
                 },
                 idempotency_suffix=f"staff_cancelled:{session.id}",
             )
+    return bookings_cancelled, bookings_refunded
 
 
 @shared_task

@@ -52,6 +52,54 @@ from apps.users.permission_service import PermissionService
 
 logger = logging.getLogger(__name__)
 
+
+def _is_admin_or_staff_actor(user) -> bool:
+    if not user or not user.is_authenticated:
+        return False
+    if getattr(user, 'is_superuser', False) or getattr(user, 'is_staff', False):
+        return True
+    return getattr(user, 'role', None) in [
+        UserRole.GYM_OWNER,
+        UserRole.GYM_MANAGER,
+        UserRole.FRONT_DESK,
+        UserRole.TRAINER,
+        UserRole.PLATFORM_ADMIN,
+    ]
+
+
+def _parse_refund_credits_choice(request):
+    """
+    Parses optional admin refund choice (`refund_credits`, `refund_credit`, `refund`)
+    from request body or query parameters.
+    Returns True, False, or None if not provided.
+    """
+    raw = None
+    data = getattr(request, 'data', None)
+    if isinstance(data, dict):
+        for key in ('refund_credits', 'refund_credit', 'refund'):
+            if key in data and data[key] is not None and data[key] != '':
+                raw = data[key]
+                break
+    if raw is None:
+        qp = getattr(request, 'query_params', None)
+        if qp is not None:
+            for key in ('refund_credits', 'refund_credit', 'refund'):
+                if key in qp and qp.get(key) not in (None, ''):
+                    raw = qp.get(key)
+                    break
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    s = str(raw).strip().lower()
+    if s in ('true', '1', 'yes', 'y'):
+        return True
+    if s in ('false', '0', 'no', 'n'):
+        return False
+    return None
+
 _STAFF_FILTER_KEYS = (
     'staff', 'staff_id', 'staff_ids', 'staff[]', 'staff_id[]', 'staff_ids[]',
     'trainer', 'trainer_id', 'trainer_ids', 'trainer[]', 'trainer_id[]', 'trainer_ids[]',
@@ -991,22 +1039,39 @@ class ClassSessionViewSet(viewsets.ModelViewSet):
         if session.status == 'cancelled':
             return Response({"detail": "Session is already cancelled."}, status=status.HTTP_400_BAD_REQUEST)
 
+        refund_choice = _parse_refund_credits_choice(request)
+        should_refund = True if refund_choice is None else refund_choice
+
         session.status = 'cancelled'
         session.save()
 
         from .tasks import cancel_session_bookings_and_refund, process_credit_refund_job
-        cancel_session_bookings_and_refund(session)
-        try:
-            process_credit_refund_job.delay(str(session.id))
-        except Exception:
-            pass
+        bookings_cancelled, bookings_refunded = cancel_session_bookings_and_refund(
+            session, refund_credits=should_refund
+        )
+        if should_refund:
+            try:
+                process_credit_refund_job.delay(str(session.id))
+            except Exception:
+                pass
 
-        return Response({"detail": "Session cancelled successfully and active booking credits refunded."}, status=status.HTTP_200_OK)
+        detail_msg = (
+            "Session cancelled successfully and active booking credits refunded."
+            if should_refund
+            else "Session cancelled successfully without refunding booking credits."
+        )
+        return Response({
+            "status": "cancelled",
+            "refunded": should_refund,
+            "bookings_cancelled": bookings_cancelled,
+            "bookings_refunded": bookings_refunded,
+            "detail": detail_msg,
+        }, status=status.HTTP_200_OK)
 
     @transaction.atomic
     def destroy(self, request, *args, **kwargs):
         """
-        Cancel a session. Triggers credit-refund for all active bookings and notifications.
+        Cancel a session. Optionally triggers credit-refund for all active bookings (defaults to True).
         """
         if getattr(request.user, 'role', None) == UserRole.GYM_MANAGER:
             from apps.users.permission_service import PermissionService
@@ -1021,17 +1086,34 @@ class ClassSessionViewSet(viewsets.ModelViewSet):
                 )
 
         session = self.get_object()
+        refund_choice = _parse_refund_credits_choice(request)
+        should_refund = True if refund_choice is None else refund_choice
+
         session.status = 'cancelled'
         session.save()
 
         from .tasks import cancel_session_bookings_and_refund, process_credit_refund_job
-        cancel_session_bookings_and_refund(session)
-        try:
-            process_credit_refund_job.delay(str(session.id))
-        except Exception:
-            pass
+        bookings_cancelled, bookings_refunded = cancel_session_bookings_and_refund(
+            session, refund_credits=should_refund
+        )
+        if should_refund:
+            try:
+                process_credit_refund_job.delay(str(session.id))
+            except Exception:
+                pass
 
-        return Response({"detail": "Session cancelled successfully and active booking credits refunded."}, status=status.HTTP_200_OK)
+        detail_msg = (
+            "Session cancelled successfully and active booking credits refunded."
+            if should_refund
+            else "Session cancelled successfully without refunding booking credits."
+        )
+        return Response({
+            "status": "cancelled",
+            "refunded": should_refund,
+            "bookings_cancelled": bookings_cancelled,
+            "bookings_refunded": bookings_refunded,
+            "detail": detail_msg,
+        }, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=['patch', 'post'], url_path='set-credits', permission_classes=[IsOwnerOrManager])
     def set_credits(self, request, pk=None):
@@ -1818,28 +1900,35 @@ class BookingViewSet(viewsets.ModelViewSet):
         cutoff_time = session.start_at - timedelta(hours=cutoff_hours)
 
         is_early_cancel = now <= cutoff_time
+        is_staff_actor = _is_admin_or_staff_actor(request.user)
+        refund_choice = _parse_refund_credits_choice(request) if is_staff_actor else None
+        should_refund = refund_choice if refund_choice is not None else is_early_cancel
 
         cancellation_reason = ''
         if hasattr(request, 'data') and isinstance(request.data, dict):
             cancellation_reason = request.data.get('cancellation_reason') or request.data.get('reason') or ''
 
         booking.status = 'cancelled'
-        booking.is_late_cancel = not is_early_cancel
+        booking.is_late_cancel = (not should_refund) if is_staff_actor and refund_choice is not None else (not is_early_cancel)
         booking.cancelled_at = now
         booking.cancellation_reason = cancellation_reason
         booking.save()
 
-        if is_early_cancel:
+        credits_refunded = 0
+        if should_refund:
+            credits_to_refund = booking.credits_used or 1
             if booking.free_credit_grant_id:
-                refund_free_credit_grant(booking.free_credit_grant_id, booking.credits_used)
+                refund_free_credit_grant(booking.free_credit_grant_id, credits_to_refund)
+                credits_refunded = credits_to_refund
             elif booking.credit_source:
                 pkg = Package.all_objects.select_for_update().select_related('package_type').filter(id=booking.credit_source.id).first()
                 if pkg:
                     pkg.refund_entitlement(
                         'classes',
-                        booking.credits_used,
+                        credits_to_refund,
                         class_subtype=getattr(booking.session.template, 'class_subtype', None),
                     )
+                    credits_refunded = credits_to_refund
 
         from .tasks import process_waitlist_promotion_job, notify_session_booking_activity
         process_waitlist_promotion_job.delay(str(session.id))
@@ -1887,9 +1976,21 @@ class BookingViewSet(viewsets.ModelViewSet):
 
         return Response({
             "status": "cancelled",
-            "refunded": is_early_cancel,
-            "detail": "Booking cancelled."
+            "refunded": should_refund,
+            "credits_refunded": credits_refunded,
+            "detail": (
+                "Booking cancelled and credits refunded."
+                if should_refund and credits_refunded > 0
+                else "Booking cancelled."
+            ),
         }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='cancel')
+    def cancel(self, request, pk=None):
+        """
+        POST alias to cancel a booking (supports `refund_credits`: true/false for staff/admins).
+        """
+        return self.destroy(request, pk=pk)
 
     @action(detail=True, methods=['post'], url_path='check-in', permission_classes=[IsAuthenticated])
     def check_in(self, request, pk=None):
@@ -2688,25 +2789,37 @@ class AppointmentViewSet(viewsets.ModelViewSet):
         cutoff_hours = tenant_settings.appointment_late_cancellation_hours if tenant_settings else 12
         cutoff_time = appointment.start_at - timedelta(hours=cutoff_hours)
         is_early_cancel = now <= cutoff_time
+        is_staff_actor = _is_admin_or_staff_actor(request.user)
+        refund_choice = _parse_refund_credits_choice(request) if is_staff_actor else None
+        should_refund = refund_choice if refund_choice is not None else is_early_cancel
 
         appointment.status = 'cancelled'
         appointment.save()
 
-        if is_early_cancel:
+        credits_refunded = 0
+        if should_refund:
+            credits_to_refund = appointment.credits_used or 1
             if appointment.free_credit_grant_id:
-                refund_free_credit_grant(appointment.free_credit_grant_id, appointment.credits_used)
+                refund_free_credit_grant(appointment.free_credit_grant_id, credits_to_refund)
+                credits_refunded = credits_to_refund
             elif appointment.credit_source:
                 pkg = Package.all_objects.select_for_update().select_related('package_type').filter(id=appointment.credit_source.id).first()
                 if pkg:
-                    pkg.refund_entitlement('appointments', appointment.credits_used)
+                    pkg.refund_entitlement('appointments', credits_to_refund)
+                    credits_refunded = credits_to_refund
 
         from .tasks import notify_appointment_cancelled
-        notify_appointment_cancelled(appointment, is_early_cancel=is_early_cancel)
+        notify_appointment_cancelled(appointment, is_early_cancel=should_refund)
 
         return Response({
             "status": "cancelled",
-            "refunded": is_early_cancel,
-            "detail": "Appointment cancelled."
+            "refunded": should_refund,
+            "credits_refunded": credits_refunded,
+            "detail": (
+                "Appointment cancelled and credits refunded."
+                if should_refund and credits_refunded > 0
+                else "Appointment cancelled."
+            ),
         }, status=status.HTTP_200_OK)
 
     @transaction.atomic

@@ -108,6 +108,8 @@ class IsOwnerOrManager(permissions.BasePermission):
             if not action and hasattr(request, 'method'):
                 action = 'view' if request.method in ['GET', 'HEAD', 'OPTIONS'] else 'edit'
             resolved_action = SCHEDULING_ACTION_MAP.get(action, action or 'view')
+            if action == 'cancel' and resource in ('bookings', 'appointments'):
+                resolved_action = 'delete'
             # Allow default read/list/detail GET APIs for gym managers in scheduling & staff_users (staff/clients)
             if request.method in permissions.SAFE_METHODS and (
                 (app == 'scheduling' and resolved_action in ('view', 'roster'))
