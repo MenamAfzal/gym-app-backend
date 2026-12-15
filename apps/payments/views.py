@@ -143,12 +143,43 @@ class PlatformLedgerViewSet(viewsets.ReadOnlyModelViewSet):
                 
             return queryset.order_by('-created_at')
 
+def _is_unconnected_or_missing_stripe_account_error(exc) -> bool:
+    msg = str(exc).lower()
+    code = str(getattr(exc, 'code', '') or '').lower()
+    if code in ('account_invalid', 'resource_missing'):
+        return True
+    needles = (
+        'not connected to your platform',
+        'does not exist',
+        'no such account',
+        'does not have access to account',
+        'account_invalid',
+    )
+    return any(needle in msg for needle in needles)
+
+
 class StripeConnectOnboardingView(APIView):
     """
     Endpoint for Gym Owners to initiate Stripe Connect Onboarding.
-    This creates an Express account, saves the ID, and returns the onboarding URL.
+    Creates an Express account if none exists (or if the stored account ID is stale/unconnected
+    to this Stripe platform), saves the ID, and returns the onboarding URL.
     """
     permission_classes = [IsAuthenticated]
+
+    @staticmethod
+    def _create_express_account(tenant, user, country="US"):
+        account = stripe.Account.create(
+            type="express",
+            country=country,
+            email=user.email,
+            capabilities={
+                "card_payments": {"requested": True},
+                "transfers": {"requested": True},
+            },
+        )
+        tenant.stripe_account_id = account.id
+        tenant.save(update_fields=['stripe_account_id'])
+        return account.id
 
     def post(self, request):
         user = request.user
@@ -165,38 +196,63 @@ class StripeConnectOnboardingView(APIView):
         if not tenant:
             return Response({"error": "No tenant associated with this user."}, status=status.HTTP_400_BAD_REQUEST)
 
-        try:
-            # Step 1: Check if they already have an account ID saved. If not, create one.
-            if not tenant.stripe_account_id:
-                account = stripe.Account.create(
-                    type="express",
-                    country="US", # This could be dynamic based on your app's needs
-                    email=user.email,
-                    capabilities={
-                        "card_payments": {"requested": True},
-                        "transfers": {"requested": True},
-                    },
-                )
-                
-                # Save the new ID directly to the Tenant model!
-                tenant.stripe_account_id = account.id
-                tenant.save()
-            
-            # Step 2: Generate the onboarding link
-            # You should configure these URLs in your frontend
-            return_url = f"https://gym-owner-portal-iota.vercel.app/dashboard/finance?success=true"
-            refresh_url = f"https://gym-owner-portal-iota.vercel.app/dashboard/finance?refresh=true"
-            
-            account_link = stripe.AccountLink.create(
-                account=tenant.stripe_account_id,
-                refresh_url=refresh_url,
-                return_url=return_url,
-                type="account_onboarding",
-            )
-            
-            # Return the URL so the frontend can redirect the user
-            return Response({"url": account_link.url}, status=status.HTTP_200_OK)
+        return_url = (
+            (request.data.get("return_url") if isinstance(request.data, dict) else None)
+            or "https://gym-owner-portal-iota.vercel.app/dashboard/finance?success=true"
+        )
+        refresh_url = (
+            (request.data.get("refresh_url") if isinstance(request.data, dict) else None)
+            or "https://gym-owner-portal-iota.vercel.app/dashboard/finance?refresh=true"
+        )
+        country = (
+            (request.data.get("country") if isinstance(request.data, dict) else None)
+            or "US"
+        )
 
+        try:
+            # Step 1: Create an Express account if none is stored yet.
+            account_id = (tenant.stripe_account_id or "").strip()
+            if not account_id:
+                account_id = self._create_express_account(tenant, user, country=country)
+
+            # Step 2: Generate the onboarding link. If the stored account_id is stale, deleted,
+            # or belongs to a different Stripe platform/mode, self-heal by creating a fresh Express account.
+            try:
+                account_link = stripe.AccountLink.create(
+                    account=account_id,
+                    refresh_url=refresh_url,
+                    return_url=return_url,
+                    type="account_onboarding",
+                )
+            except Exception as link_exc:
+                if not _is_unconnected_or_missing_stripe_account_error(link_exc):
+                    raise
+                logger.warning(
+                    "Stored Stripe Connect account %s for tenant %s is not connected or missing (%s). "
+                    "Creating a fresh Express account and retrying AccountLink.",
+                    account_id,
+                    tenant.id,
+                    link_exc,
+                )
+                account_id = self._create_express_account(tenant, user, country=country)
+                account_link = stripe.AccountLink.create(
+                    account=account_id,
+                    refresh_url=refresh_url,
+                    return_url=return_url,
+                    type="account_onboarding",
+                )
+
+            return Response(
+                {
+                    "url": account_link.url,
+                    "stripe_account_id": account_id,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        except stripe.error.InvalidRequestError as e:
+            logger.error(f"Stripe Connect invalid request for tenant {tenant.id}: {str(e)}")
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
             logger.error(f"Stripe Connect error for tenant {tenant.id}: {str(e)}")
             return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)

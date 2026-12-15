@@ -217,3 +217,53 @@ class GymOwnerPayoutFlowTestCase(TestCase):
         self.assertEqual(self.client_api.get('/api/v1/payments/tenant/payouts/balance/').status_code, 403)
         self.assertEqual(self.client_api.post('/api/v1/payments/tenant/payouts/request/', {}, format='json').status_code, 403)
         self.assertEqual(self.owner_api.get('/api/v1/payments/admin/payouts/').status_code, 403)
+
+    @patch('apps.payments.views.stripe.AccountLink.create')
+    @patch('apps.payments.views.stripe.Account.create')
+    def test_connect_onboarding_creates_account_when_missing_and_self_heals_unconnected_account(self, mock_acct_create, mock_link_create):
+        import stripe
+
+        # 1. Tenant has no stripe_account_id yet -> creates Express account + onboarding link
+        self.tenant.stripe_account_id = None
+        self.tenant.save(update_fields=['stripe_account_id'])
+        mock_acct_create.return_value = SimpleNamespace(id='acct_fresh_001')
+        mock_link_create.return_value = SimpleNamespace(url='https://connect.stripe.com/setup/e/acct_fresh_001')
+
+        resp1 = self.owner_api.post('/api/v1/payments/connect/', {}, format='json')
+        self.assertEqual(resp1.status_code, 200, resp1.data)
+        self.assertEqual(resp1.data['url'], 'https://connect.stripe.com/setup/e/acct_fresh_001')
+        self.assertEqual(resp1.data['stripe_account_id'], 'acct_fresh_001')
+        self.tenant.refresh_from_db()
+        self.assertEqual(self.tenant.stripe_account_id, 'acct_fresh_001')
+
+        # 2. Tenant has a stale/unconnected stripe_account_id -> self-heals instead of returning 500
+        self.tenant.stripe_account_id = 'acct_stale_other_platform'
+        self.tenant.save(update_fields=['stripe_account_id'])
+        mock_acct_create.return_value = SimpleNamespace(id='acct_recreated_002')
+        mock_link_create.side_effect = [
+            stripe.error.InvalidRequestError(
+                'You requested an account link for an account that is not connected to your platform or does not exist.',
+                param='account',
+            ),
+            SimpleNamespace(url='https://connect.stripe.com/setup/e/acct_recreated_002'),
+        ]
+
+        resp2 = self.owner_api.post('/api/v1/payments/connect/', {}, format='json')
+        self.assertEqual(resp2.status_code, 200, resp2.data)
+        self.assertEqual(resp2.data['url'], 'https://connect.stripe.com/setup/e/acct_recreated_002')
+        self.assertEqual(resp2.data['stripe_account_id'], 'acct_recreated_002')
+        self.tenant.refresh_from_db()
+        self.assertEqual(self.tenant.stripe_account_id, 'acct_recreated_002')
+
+    @patch('apps.payments.payout_service.stripe.Account.retrieve')
+    def test_connect_status_returns_disconnected_for_stale_account(self, mock_retrieve):
+        import stripe
+
+        mock_retrieve.side_effect = stripe.error.InvalidRequestError(
+            'No such account: acct_test_apex123',
+            param='account',
+        )
+        resp = self.owner_api.get('/api/v1/payments/connect/status/')
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertFalse(resp.data['is_connected'])
+        self.assertIsNone(resp.data['stripe_account_id'])

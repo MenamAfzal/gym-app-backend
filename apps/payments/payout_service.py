@@ -55,17 +55,34 @@ def _get_platform_admins():
 
 
 def get_connect_account_status(tenant):
-    if not tenant or not tenant.stripe_account_id:
-        return {
-            'is_connected': False,
-            'stripe_account_id': None,
-            'payouts_enabled': False,
-            'charges_enabled': False,
-            'details_submitted': False,
-            'requirements_currently_due': [],
-        }
+    disconnected_payload = {
+        'is_connected': False,
+        'stripe_account_id': None,
+        'payouts_enabled': False,
+        'charges_enabled': False,
+        'details_submitted': False,
+        'requirements_currently_due': [],
+    }
+    if not tenant or not (tenant.stripe_account_id or '').strip():
+        return disconnected_payload
 
-    account = stripe.Account.retrieve(tenant.stripe_account_id)
+    try:
+        account = stripe.Account.retrieve(tenant.stripe_account_id)
+    except Exception as exc:
+        msg = str(exc).lower()
+        code = str(getattr(exc, 'code', '') or '').lower()
+        if code in ('account_invalid', 'resource_missing') or any(
+            needle in msg
+            for needle in (
+                'not connected to your platform',
+                'does not exist',
+                'no such account',
+                'does not have access to account',
+                'account_invalid',
+            )
+        ):
+            return disconnected_payload
+        raise
     payouts_enabled = bool(getattr(account, 'payouts_enabled', False))
     charges_enabled = bool(getattr(account, 'charges_enabled', False))
     details_submitted = bool(getattr(account, 'details_submitted', False))
