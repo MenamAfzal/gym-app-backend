@@ -20,7 +20,7 @@ from .models import (
     RecurrenceRule, ClassSession, ZoomClass, Booking, Appointment, Waitlist,
     SubstituteRequest, PackageType, Package, Payment, CancellationPolicy,
     StaffClientAssignment, Event, EventSession, EventEnrollment,
-    TenantBookingSettings, FreeCreditGrant
+    TenantBookingSettings, FreeCreditGrant, FreeCreditGrantSubtypeBalance
 )
 from .serializers import (
     LocationSerializer, RoomSerializer, SpotTypeSerializer, RoomLayoutSerializer,
@@ -1686,17 +1686,18 @@ class BookingViewSet(viewsets.ModelViewSet):
         tenant_settings = TenantBookingSettings.get_or_create_for_tenant(booking_tenant)
         required_credits = session.get_effective_credit_cost(tenant_settings)
 
+        session_subtype = getattr(session.template, 'class_subtype', None)
         free_grant = deduct_free_credit_grant(
             client=target_client,
             category='sessions',
             required_credits=required_credits,
             location=session.template.location,
+            class_subtype=session_subtype,
         )
         package = None
         if not free_grant:
             from .services import find_entitled_package
             now = timezone.now()
-            session_subtype = getattr(session.template, 'class_subtype', None)
             package = find_entitled_package(
                 client=target_client,
                 category='classes',
@@ -1734,6 +1735,22 @@ class BookingViewSet(viewsets.ModelViewSet):
                     subtype_label = f"the '{session_subtype.name}' class subtype" if session_subtype else "this class subtype"
                     return Response(
                         {"detail": f"Your purchased class package has no remaining credits for {subtype_label}."},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+                has_other_subtype_free_grant = FreeCreditGrant.all_objects.filter(
+                    client=target_client,
+                    is_active=True,
+                    credits_remaining__gte=required_credits,
+                    expires_at__gt=now,
+                ).filter(
+                    Q(location=session.template.location) | Q(location__isnull=True)
+                ).filter(
+                    Q(class_subtype__isnull=False) | Q(subtype_balances__isnull=False)
+                ).exists()
+                if has_other_subtype_free_grant:
+                    subtype_label = f"the '{session_subtype.name}' class subtype" if session_subtype else "this class subtype"
+                    return Response(
+                        {"detail": f"Your free session credits have no remaining balance for {subtype_label}."},
                         status=status.HTTP_400_BAD_REQUEST
                     )
                 has_other_service_pkg = Package.all_objects.filter(
@@ -1928,7 +1945,11 @@ class BookingViewSet(viewsets.ModelViewSet):
         if should_refund:
             credits_to_refund = booking.credits_used or 1
             if booking.free_credit_grant_id:
-                refund_free_credit_grant(booking.free_credit_grant_id, credits_to_refund)
+                refund_free_credit_grant(
+                    booking.free_credit_grant_id,
+                    credits_to_refund,
+                    class_subtype=getattr(booking.session.template, 'class_subtype', None),
+                )
                 credits_refunded = credits_to_refund
             elif booking.credit_source:
                 pkg = Package.all_objects.select_for_update().select_related('package_type').filter(id=booking.credit_source.id).first()
@@ -2265,11 +2286,13 @@ class WaitlistViewSet(viewsets.ModelViewSet):
         package = None
         free_grant = None
         if required_credits > 0:
+            session_subtype = getattr(session.template, 'class_subtype', None)
             free_grant = deduct_free_credit_grant(
                 client=target_client,
                 category='sessions',
                 required_credits=required_credits,
                 location=session.template.location,
+                class_subtype=session_subtype,
             )
             if not free_grant:
                 from .services import find_entitled_package
@@ -4269,7 +4292,9 @@ class FreeCreditGrantViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         tenant = getattr(self.request, 'tenant', None) or getattr(user, 'tenant', None)
-        qs = FreeCreditGrant.all_objects.select_related('client', 'client__profile', 'location', 'granted_by')
+        qs = FreeCreditGrant.all_objects.select_related(
+            'client', 'client__profile', 'location', 'granted_by', 'class_subtype'
+        ).prefetch_related('subtype_balances__class_subtype')
         if tenant:
             qs = qs.filter(tenant=tenant)
 
@@ -4295,6 +4320,13 @@ class FreeCreditGrantViewSet(viewsets.ModelViewSet):
             cat_key = str(category).strip().lower()
             matching_ids = [g.id for g in qs if g.supports_category(cat_key)]
             qs = qs.filter(id__in=matching_ids)
+        class_subtype = params.get('class_subtype') or params.get('subtype')
+        if class_subtype:
+            matching_ids = [
+                g.id for g in qs
+                if g.supports_session_subtype(class_subtype, required_credits=1)
+            ]
+            qs = qs.filter(id__in=matching_ids)
         return qs
 
     @transaction.atomic
@@ -4308,7 +4340,7 @@ class FreeCreditGrantViewSet(viewsets.ModelViewSet):
         tenant = getattr(request, 'tenant', None) or getattr(request.user, 'tenant', None) or getattr(client, 'tenant', None)
         manager_loc_ids = PermissionService.get_manager_location_ids(request.user)
 
-        created_grants = []
+        created_grant_ids = []
         for item in validated['grants']:
             loc = item.get('location') or default_location
             if manager_loc_ids is not None and loc and loc.id not in manager_loc_ids:
@@ -4321,6 +4353,7 @@ class FreeCreditGrantViewSet(viewsets.ModelViewSet):
                 client=client,
                 location=loc,
                 granted_by=request.user,
+                class_subtype=item.get('class_subtype'),
                 categories=item['categories'],
                 credits_granted=item['credits'],
                 credits_remaining=item['credits'],
@@ -4329,7 +4362,26 @@ class FreeCreditGrantViewSet(viewsets.ModelViewSet):
                 limitations=item.get('limitations', ''),
                 is_active=True,
             )
-            created_grants.append(grant)
+            subtype_credits = item.get('subtype_credits') or []
+            if subtype_credits:
+                FreeCreditGrantSubtypeBalance.objects.bulk_create([
+                    FreeCreditGrantSubtypeBalance(
+                        grant=grant,
+                        class_subtype=sc['class_subtype'],
+                        credits_granted=sc['credits'],
+                        credits_remaining=sc['credits'],
+                    )
+                    for sc in subtype_credits
+                ])
+            created_grant_ids.append(grant.id)
+
+        grants_by_id = {
+            g.id: g
+            for g in FreeCreditGrant.all_objects.filter(id__in=created_grant_ids)
+            .select_related('client', 'client__profile', 'location', 'granted_by', 'class_subtype')
+            .prefetch_related('subtype_balances__class_subtype')
+        }
+        created_grants = [grants_by_id[gid] for gid in created_grant_ids if gid in grants_by_id]
 
         from .tasks import notify_free_credits_granted
         notify_free_credits_granted(created_grants, client=client, tenant=tenant, granted_by=request.user)
@@ -4355,20 +4407,72 @@ class FreeCreditGrantViewSet(viewsets.ModelViewSet):
             is_active=True,
             credits_remaining__gt=0,
             expires_at__gt=now,
-        ).select_related('location', 'granted_by').order_by('expires_at')
+        ).select_related('location', 'granted_by', 'class_subtype').prefetch_related(
+            'subtype_balances__class_subtype'
+        ).order_by('expires_at')
         location_id = request.query_params.get('location') or request.query_params.get('location_id')
         if location_id:
             qs = qs.filter(Q(location_id=location_id) | Q(location__isnull=True))
 
+        class_subtype = request.query_params.get('class_subtype') or request.query_params.get('subtype')
         grants = list(qs)
+        if class_subtype:
+            grants = [
+                g for g in grants
+                if g.supports_session_subtype(class_subtype, required_credits=1)
+            ]
+
         balances = {'sessions': 0, 'appointments': 0, 'events': 0}
+        session_all_subtypes_credits = 0
+        subtype_totals = {}
+
         for g in grants:
             for c in (g.categories or []):
-                if c in balances:
+                if c not in balances:
+                    continue
+                if c == 'sessions':
+                    sub_bals = list(g.subtype_balances.all())
+                    if sub_bals:
+                        for sb in sub_bals:
+                            if class_subtype and str(sb.class_subtype_id) != str(class_subtype):
+                                continue
+                            if sb.credits_remaining <= 0:
+                                continue
+                            balances['sessions'] += sb.credits_remaining
+                            key = str(sb.class_subtype_id)
+                            if key not in subtype_totals:
+                                subtype_totals[key] = {
+                                    'class_subtype': key,
+                                    'class_subtype_name': sb.class_subtype.name if sb.class_subtype else None,
+                                    'credits_remaining': 0,
+                                }
+                            subtype_totals[key]['credits_remaining'] += sb.credits_remaining
+                    elif g.class_subtype_id is not None:
+                        if not class_subtype or str(g.class_subtype_id) == str(class_subtype):
+                            balances['sessions'] += g.credits_remaining
+                            key = str(g.class_subtype_id)
+                            if key not in subtype_totals:
+                                subtype_totals[key] = {
+                                    'class_subtype': key,
+                                    'class_subtype_name': g.class_subtype.name if g.class_subtype else None,
+                                    'credits_remaining': 0,
+                                }
+                            subtype_totals[key]['credits_remaining'] += g.credits_remaining
+                    else:
+                        balances['sessions'] += g.credits_remaining
+                        session_all_subtypes_credits += g.credits_remaining
+                else:
                     balances[c] += g.credits_remaining
+
+        session_subtype_balances = sorted(
+            subtype_totals.values(),
+            key=lambda x: (x.get('class_subtype_name') or '').lower(),
+        )
 
         return Response({
             "balances": balances,
+            "session_all_subtypes_credits": session_all_subtypes_credits,
+            "session_subtype_balances": session_subtype_balances,
             "grants": FreeCreditGrantSerializer(grants, many=True, context={'request': request}).data,
         })
 

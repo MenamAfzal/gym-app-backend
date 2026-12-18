@@ -775,7 +775,22 @@ def notify_free_credits_granted(grants, *, client, tenant, granted_by=None) -> N
             for c in (g.categories or []):
                 if c not in all_categories:
                     all_categories.append(c)
-            cats_text = ', '.join(cats)
+            sub_bals = list(g.subtype_balances.all()) if hasattr(g, 'subtype_balances') else []
+            subtype_desc = ''
+            if 'sessions' in (g.categories or []):
+                if sub_bals:
+                    parts = [
+                        f"{sb.class_subtype.name}: {sb.credits_granted}"
+                        for sb in sub_bals
+                        if sb.class_subtype
+                    ]
+                    if parts:
+                        subtype_desc = f" ({', '.join(parts)})"
+                elif getattr(g, 'class_subtype', None):
+                    subtype_desc = f" ({g.class_subtype.name})"
+                else:
+                    subtype_desc = " (All Subtypes)"
+            cats_text = ', '.join(cats) + subtype_desc
             exp_text = g.expires_at.strftime('%b %d, %Y')
             loc_text = f"Valid at {g.location.name} only" if g.location else "Valid at all gym locations"
             lim_parts = [loc_text]
@@ -788,6 +803,18 @@ def notify_free_credits_granted(grants, *, client, tenant, granted_by=None) -> N
             grants_payload.append({
                 'grant_id': str(g.id),
                 'categories': g.categories,
+                'all_subtypes': g.all_subtypes,
+                'class_subtype': str(g.class_subtype_id) if g.class_subtype_id else None,
+                'class_subtype_name': g.class_subtype.name if getattr(g, 'class_subtype', None) else None,
+                'subtype_balances': [
+                    {
+                        'class_subtype': str(sb.class_subtype_id),
+                        'class_subtype_name': sb.class_subtype.name if sb.class_subtype else None,
+                        'credits_granted': sb.credits_granted,
+                        'credits_remaining': sb.credits_remaining,
+                    }
+                    for sb in sub_bals
+                ],
                 'credits_granted': g.credits_granted,
                 'validity_days': g.validity_days,
                 'expires_at': g.expires_at.isoformat(),
@@ -1047,7 +1074,11 @@ def cancel_session_bookings_and_refund(session, refund_credits: bool = True):
                 credits_to_refund = booking.credits_used or 1
                 if booking.free_credit_grant_id:
                     from .services import refund_free_credit_grant
-                    refund_free_credit_grant(booking.free_credit_grant_id, credits_to_refund)
+                    refund_free_credit_grant(
+                        booking.free_credit_grant_id,
+                        credits_to_refund,
+                        class_subtype=class_subtype,
+                    )
                     bookings_refunded += 1
                 else:
                     pkg = None

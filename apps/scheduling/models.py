@@ -1502,6 +1502,14 @@ class FreeCreditGrant(UUIDMixin, TimestampMixin, TenantMixin):
     client = models.ForeignKey(User, on_delete=models.CASCADE, related_name='free_credit_grants')
     location = models.ForeignKey(Location, on_delete=models.SET_NULL, null=True, blank=True, related_name='free_credit_grants')
     granted_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='granted_free_credits')
+    class_subtype = models.ForeignKey(
+        'ClassSubtype',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='free_credit_grants',
+        help_text="Optional single session subtype restriction. Leave empty (with no subtype_balances) to allow all session subtypes.",
+    )
     categories = models.JSONField(default=list)
     credits_granted = models.PositiveIntegerField()
     credits_remaining = models.PositiveIntegerField()
@@ -1520,12 +1528,90 @@ class FreeCreditGrant(UUIDMixin, TimestampMixin, TenantMixin):
     def is_expired(self):
         return timezone.now() >= self.expires_at
 
+    @property
+    def all_subtypes(self) -> bool:
+        """True when session credits on this grant can be used for any session subtype."""
+        if self.class_subtype_id is not None:
+            return False
+        prefetched = getattr(self, '_prefetched_objects_cache', None)
+        if prefetched and 'subtype_balances' in prefetched:
+            return len(prefetched['subtype_balances']) == 0
+        return not self.subtype_balances.exists()
+
     def supports_category(self, category: str) -> bool:
-        return category in (self.categories or [])
+        cat = (category or '').strip().lower()
+        if cat == 'classes':
+            cat = self.CATEGORY_SESSIONS
+        return cat in (self.categories or [])
+
+    def supports_session_subtype(self, class_subtype=None, required_credits: int = 1) -> bool:
+        """
+        Check whether this grant can cover a session with `class_subtype` for `required_credits`.
+        - If `subtype_balances` exist: requires a matching balance row with enough remaining credits.
+        - Else if `class_subtype_id` is set: requires an exact subtype match and enough `credits_remaining`.
+        - Else (all subtypes): any session subtype (including None) is eligible if `credits_remaining >= required_credits`.
+        """
+        if not self.supports_category(self.CATEGORY_SESSIONS):
+            return False
+        if self.credits_remaining < required_credits:
+            return False
+
+        subtype_id = getattr(class_subtype, 'id', class_subtype)
+        prefetched = getattr(self, '_prefetched_objects_cache', None)
+        if prefetched and 'subtype_balances' in prefetched:
+            balances = list(prefetched['subtype_balances'])
+        else:
+            balances = list(self.subtype_balances.all())
+
+        if balances:
+            if not subtype_id:
+                return False
+            return any(
+                str(b.class_subtype_id) == str(subtype_id) and b.credits_remaining >= required_credits
+                for b in balances
+            )
+
+        if self.class_subtype_id is not None:
+            if not subtype_id:
+                return False
+            return str(self.class_subtype_id) == str(subtype_id)
+
+        return True
 
     def __str__(self):
         cats = ', '.join(self.categories or [])
         return f"{self.client.email}: {self.credits_remaining}/{self.credits_granted} [{cats}]"
+
+
+class FreeCreditGrantSubtypeBalance(UUIDMixin, TimestampMixin):
+    """
+    Tracks per-subtype credit allocation and remaining balance on a FreeCreditGrant
+    when an Admin grants Session free credits for one or more specific session subtypes.
+    """
+    grant = models.ForeignKey(
+        FreeCreditGrant,
+        on_delete=models.CASCADE,
+        related_name='subtype_balances',
+    )
+    class_subtype = models.ForeignKey(
+        ClassSubtype,
+        on_delete=models.CASCADE,
+        related_name='free_credit_grant_balances',
+    )
+    credits_granted = models.PositiveIntegerField(default=0)
+    credits_remaining = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['class_subtype__name']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['grant', 'class_subtype'],
+                name='unique_fcg_class_subtype_balance',
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.grant_id} — {self.class_subtype.name}: {self.credits_remaining}/{self.credits_granted}"
 
 
 class TenantBookingSettings(UUIDMixin, TimestampMixin):

@@ -9,7 +9,7 @@ from .models import (
     SubstituteRequest, PackageType, Package, PackageGrantSource, Payment, CancellationPolicy,
     PackageTypeSubtypeCredit, PackageSubtypeBalance,
     StaffClientAssignment, FacilityAccessLog, ClientBookingPreference,
-    Event, EventSession, EventEnrollment, TenantBookingSettings, FreeCreditGrant
+    Event, EventSession, EventEnrollment, TenantBookingSettings, FreeCreditGrant, FreeCreditGrantSubtypeBalance
 )
 from apps.users.models import User, UserRole
 
@@ -2229,11 +2229,40 @@ class TenantBookingSettingsSerializer(serializers.ModelSerializer):
         return value
 
 
+class FreeCreditGrantSubtypeBalanceSerializer(serializers.ModelSerializer):
+    class_subtype_name = serializers.CharField(source='class_subtype.name', read_only=True)
+
+    class Meta:
+        model = FreeCreditGrantSubtypeBalance
+        fields = ['id', 'class_subtype', 'class_subtype_name', 'credits_granted', 'credits_remaining']
+        read_only_fields = fields
+
+
+class FreeCreditGrantSubtypeCreditInputSerializer(serializers.Serializer):
+    class_subtype = serializers.PrimaryKeyRelatedField(queryset=ClassSubtype.all_objects.all())
+    credits = serializers.IntegerField(min_value=1)
+
+    def to_internal_value(self, data):
+        if isinstance(data, dict):
+            data_copy = dict(data)
+            for alias in ('class_subtype_id', 'subtype', 'subtype_id'):
+                if alias in data_copy and 'class_subtype' not in data_copy:
+                    data_copy['class_subtype'] = data_copy.get(alias)
+            for alias in ('credit_count', 'quantity', 'credits_granted'):
+                if alias in data_copy and 'credits' not in data_copy:
+                    data_copy['credits'] = data_copy.get(alias)
+            data = data_copy
+        return super().to_internal_value(data)
+
+
 class FreeCreditGrantSerializer(serializers.ModelSerializer):
     client_email = serializers.CharField(source='client.email', read_only=True)
     client_name = serializers.SerializerMethodField()
     location_name = serializers.CharField(source='location.name', read_only=True, default=None)
     granted_by_email = serializers.CharField(source='granted_by.email', read_only=True, default=None)
+    class_subtype_name = serializers.CharField(source='class_subtype.name', read_only=True, default=None)
+    all_subtypes = serializers.BooleanField(read_only=True)
+    subtype_balances = FreeCreditGrantSubtypeBalanceSerializer(many=True, read_only=True)
     is_expired = serializers.BooleanField(read_only=True)
 
     class Meta:
@@ -2241,7 +2270,8 @@ class FreeCreditGrantSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'client', 'client_email', 'client_name',
             'location', 'location_name', 'granted_by', 'granted_by_email',
-            'categories', 'credits_granted', 'credits_remaining',
+            'categories', 'all_subtypes', 'class_subtype', 'class_subtype_name', 'subtype_balances',
+            'credits_granted', 'credits_remaining',
             'validity_days', 'expires_at', 'is_expired', 'limitations',
             'is_active', 'created_at',
         ]
@@ -2257,18 +2287,47 @@ class FreeCreditGrantItemSerializer(serializers.Serializer):
         required=False,
     )
     category = serializers.CharField(required=False)
-    credits = serializers.IntegerField(min_value=1)
+    credits = serializers.IntegerField(min_value=1, required=False)
     validity_days = serializers.IntegerField(min_value=1, max_value=365, required=False)
     expires_at = serializers.DateTimeField(required=False)
     limitations = serializers.CharField(required=False, allow_blank=True, default='')
     location = serializers.PrimaryKeyRelatedField(
         queryset=Location.all_objects.all(), required=False, allow_null=True
     )
+    all_subtypes = serializers.BooleanField(required=False, allow_null=True, default=None)
+    class_subtype = serializers.PrimaryKeyRelatedField(
+        queryset=ClassSubtype.all_objects.all(), required=False, allow_null=True
+    )
+    subtype_credits = FreeCreditGrantSubtypeCreditInputSerializer(many=True, required=False)
+
+    def to_internal_value(self, data):
+        if isinstance(data, dict):
+            data_copy = dict(data)
+            for alias in ('class_subtype_id', 'subtype', 'subtype_id'):
+                if alias in data_copy and 'class_subtype' not in data_copy:
+                    data_copy['class_subtype'] = data_copy.get(alias)
+            for alias in ('subtypes', 'class_subtypes', 'subtype_allocations'):
+                if alias in data_copy and 'subtype_credits' not in data_copy:
+                    data_copy['subtype_credits'] = data_copy.get(alias)
+            data = data_copy
+        return super().to_internal_value(data)
 
     def validate(self, data):
+        all_subtypes = data.get('all_subtypes')
+        class_subtype = data.get('class_subtype')
+        subtype_credits = data.get('subtype_credits') or []
+
+        if all_subtypes is True:
+            class_subtype = None
+            subtype_credits = []
+            data['class_subtype'] = None
+            data['subtype_credits'] = []
+
         raw_cats = data.get('categories')
         if not raw_cats and data.get('category'):
             raw_cats = [data['category']]
+        if not raw_cats and (class_subtype is not None or subtype_credits):
+            raw_cats = ['sessions']
         if not raw_cats:
             raise serializers.ValidationError({"categories": "At least one category (sessions, appointments, events) is required."})
 
@@ -2290,6 +2349,36 @@ class FreeCreditGrantItemSerializer(serializers.Serializer):
                 normalized.append(key)
 
         data['categories'] = normalized
+
+        if (class_subtype is not None or subtype_credits) and 'sessions' not in normalized:
+            raise serializers.ValidationError({
+                "subtype_credits": "Session subtypes can only be configured when 'sessions' is included in categories."
+            })
+
+        if subtype_credits:
+            seen_ids = set()
+            total_credits = 0
+            for entry in subtype_credits:
+                st = entry['class_subtype']
+                if st.id in seen_ids:
+                    raise serializers.ValidationError({
+                        "subtype_credits": f"Duplicate class subtype '{st.name}' in subtype_credits."
+                    })
+                seen_ids.add(st.id)
+                total_credits += entry['credits']
+            data['credits'] = total_credits
+            data['class_subtype'] = subtype_credits[0]['class_subtype'] if len(subtype_credits) == 1 else None
+            data['subtype_credits'] = subtype_credits
+        elif class_subtype is not None:
+            if not data.get('credits'):
+                raise serializers.ValidationError({"credits": "This field is required."})
+            data['class_subtype'] = class_subtype
+            data['subtype_credits'] = [{'class_subtype': class_subtype, 'credits': data['credits']}]
+        else:
+            if not data.get('credits'):
+                raise serializers.ValidationError({"credits": "This field is required."})
+            data['class_subtype'] = None
+            data['subtype_credits'] = []
 
         validity_days = data.get('validity_days')
         expires_at = data.get('expires_at')
@@ -2319,6 +2408,23 @@ class FreeCreditGrantCreateSerializer(serializers.Serializer):
     validity_days = serializers.IntegerField(min_value=1, max_value=365, required=False)
     expires_at = serializers.DateTimeField(required=False)
     limitations = serializers.CharField(required=False, allow_blank=True, default='')
+    all_subtypes = serializers.BooleanField(required=False, allow_null=True, default=None)
+    class_subtype = serializers.PrimaryKeyRelatedField(
+        queryset=ClassSubtype.all_objects.all(), required=False, allow_null=True
+    )
+    subtype_credits = FreeCreditGrantSubtypeCreditInputSerializer(many=True, required=False)
+
+    def to_internal_value(self, data):
+        if isinstance(data, dict):
+            data_copy = dict(data)
+            for alias in ('class_subtype_id', 'subtype', 'subtype_id'):
+                if alias in data_copy and 'class_subtype' not in data_copy:
+                    data_copy['class_subtype'] = data_copy.get(alias)
+            for alias in ('subtypes', 'class_subtypes', 'subtype_allocations'):
+                if alias in data_copy and 'subtype_credits' not in data_copy:
+                    data_copy['subtype_credits'] = data_copy.get(alias)
+            data = data_copy
+        return super().to_internal_value(data)
 
     def validate(self, data):
         client = data['client']
@@ -2342,11 +2448,20 @@ class FreeCreditGrantCreateSerializer(serializers.Serializer):
         grants = data.get('grants')
         if not grants:
             single_item = {
-                k: data[k] for k in ('categories', 'category', 'credits', 'validity_days', 'expires_at', 'limitations')
-                if k in data
+                k: data[k] for k in ('categories', 'category', 'credits', 'validity_days', 'expires_at', 'limitations', 'all_subtypes')
+                if k in data and data[k] is not None
             }
             if top_location is not None:
                 single_item['location'] = top_location.pk
+            top_subtype = data.get('class_subtype')
+            if top_subtype is not None:
+                single_item['class_subtype'] = top_subtype.pk
+            top_subtype_credits = data.get('subtype_credits')
+            if top_subtype_credits:
+                single_item['subtype_credits'] = [
+                    {'class_subtype': entry['class_subtype'].pk, 'credits': entry['credits']}
+                    for entry in top_subtype_credits
+                ]
             item_ser = FreeCreditGrantItemSerializer(data=single_item)
             item_ser.is_valid(raise_exception=True)
             validated_item = dict(item_ser.validated_data)
@@ -2357,6 +2472,16 @@ class FreeCreditGrantCreateSerializer(serializers.Serializer):
                 item_loc = item.get('location')
                 if item_loc is not None and tenant and item_loc.tenant_id != tenant.id:
                     raise serializers.ValidationError({"location": "Selected location does not belong to your gym."})
+
+        for item in data['grants']:
+            item_st = item.get('class_subtype')
+            if item_st is not None and tenant and item_st.tenant_id != tenant.id:
+                raise serializers.ValidationError({"class_subtype": "Selected class subtype does not belong to your gym."})
+            for sc in item.get('subtype_credits') or []:
+                st = sc['class_subtype']
+                if tenant and st.tenant_id != tenant.id:
+                    raise serializers.ValidationError({"subtype_credits": f"Class subtype '{st.name}' does not belong to your gym."})
+
         return data
 
         

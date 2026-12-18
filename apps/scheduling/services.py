@@ -949,11 +949,16 @@ def get_eligible_substitutes_for_event_session(event_session, request=None):
     )
 
 
-def deduct_free_credit_grant(*, client, category: str, required_credits: int, location=None):
+def deduct_free_credit_grant(*, client, category: str, required_credits: int, location=None, class_subtype=None):
     if not client or required_credits <= 0:
         return None
+    from collections import defaultdict
     from django.db.models import Q
-    from .models import FreeCreditGrant
+    from .models import FreeCreditGrant, FreeCreditGrantSubtypeBalance
+
+    cat = (category or '').strip().lower()
+    if cat == 'classes':
+        cat = FreeCreditGrant.CATEGORY_SESSIONS
 
     location_id = getattr(location, 'id', location)
     qs = FreeCreditGrant.all_objects.select_for_update().filter(
@@ -965,22 +970,74 @@ def deduct_free_credit_grant(*, client, category: str, required_credits: int, lo
     if location_id:
         qs = qs.filter(Q(location_id=location_id) | Q(location__isnull=True))
 
-    for grant in qs.order_by('expires_at', 'created_at'):
-        if grant.supports_category(category):
-            grant.credits_remaining -= required_credits
-            grant.save(update_fields=['credits_remaining', 'updated_at'])
-            return grant
+    grants = [g for g in qs.order_by('expires_at', 'created_at') if g.supports_category(cat)]
+    if not grants:
+        return None
+
+    if cat != FreeCreditGrant.CATEGORY_SESSIONS:
+        grant = grants[0]
+        grant.credits_remaining -= required_credits
+        grant.save(update_fields=['credits_remaining', 'updated_at'])
+        return grant
+
+    subtype_id = getattr(class_subtype, 'id', class_subtype)
+    balances_by_grant = defaultdict(list)
+    for b in FreeCreditGrantSubtypeBalance.objects.filter(grant_id__in=[g.id for g in grants]):
+        balances_by_grant[b.grant_id].append(b)
+
+    specific_matches = []
+    all_subtype_matches = []
+
+    for grant in grants:
+        sub_bals = balances_by_grant.get(grant.id, [])
+        if sub_bals:
+            if subtype_id and any(
+                str(b.class_subtype_id) == str(subtype_id) and b.credits_remaining >= required_credits
+                for b in sub_bals
+            ):
+                specific_matches.append((grant, True))
+        elif grant.class_subtype_id is not None:
+            if subtype_id and str(grant.class_subtype_id) == str(subtype_id):
+                specific_matches.append((grant, False))
+        else:
+            all_subtype_matches.append((grant, False))
+
+    for grant, uses_subtype_balance in (specific_matches + all_subtype_matches):
+        if uses_subtype_balance:
+            sub_bal = (
+                FreeCreditGrantSubtypeBalance.objects.select_for_update()
+                .filter(grant_id=grant.id, class_subtype_id=subtype_id, credits_remaining__gte=required_credits)
+                .first()
+            )
+            if not sub_bal:
+                continue
+            sub_bal.credits_remaining -= required_credits
+            sub_bal.save(update_fields=['credits_remaining', 'updated_at'])
+        grant.credits_remaining = max(0, grant.credits_remaining - required_credits)
+        grant.save(update_fields=['credits_remaining', 'updated_at'])
+        return grant
+
     return None
 
 
-def refund_free_credit_grant(grant_id, credits: int) -> None:
+def refund_free_credit_grant(grant_id, credits: int, class_subtype=None) -> None:
     if not grant_id or not credits or credits <= 0:
         return
-    from .models import FreeCreditGrant
+    from .models import FreeCreditGrant, FreeCreditGrantSubtypeBalance
     grant = FreeCreditGrant.all_objects.select_for_update().filter(id=grant_id).first()
     if grant:
         grant.credits_remaining += credits
         grant.save(update_fields=['credits_remaining', 'updated_at'])
+        subtype_id = getattr(class_subtype, 'id', class_subtype)
+        if subtype_id:
+            sub_bal = (
+                FreeCreditGrantSubtypeBalance.objects.select_for_update()
+                .filter(grant_id=grant.id, class_subtype_id=subtype_id)
+                .first()
+            )
+            if sub_bal:
+                sub_bal.credits_remaining += credits
+                sub_bal.save(update_fields=['credits_remaining', 'updated_at'])
 
 
 def find_entitled_package(*, client, category: str, required_credits: int = 1, location=None, class_subtype=None, lock: bool = True):
