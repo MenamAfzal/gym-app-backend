@@ -1765,6 +1765,9 @@ class BookingViewSet(viewsets.ModelViewSet):
 
         if existing_booking:
             existing_booking.status = 'booked'
+            existing_booking.is_late_cancel = False
+            existing_booking.cancelled_at = None
+            existing_booking.cancellation_reason = ''
             existing_booking.credit_source = package
             existing_booking.free_credit_grant = free_grant
             existing_booking.credits_used = required_credits
@@ -1825,21 +1828,28 @@ class BookingViewSet(viewsets.ModelViewSet):
             pass
 
         # Create confirmation notification
+        import uuid as _uuid
         from apps.notifications.services import NotificationService
         from apps.notifications.events import BookingConfirmedEvent
         tenant_id = getattr(booking_tenant, 'id', None) or getattr(getattr(request, 'tenant', None), 'id', None)
         gym_name = getattr(booking_tenant, 'name', '') or getattr(getattr(request, 'tenant', None), 'name', 'Your Gym')
         if tenant_id:
             try:
+                class_name = session.template.name if session.template else 'Class'
                 NotificationService.handle_event(BookingConfirmedEvent(
                     tenant_id=tenant_id,
                     recipient_id=target_client.id,
                     entity_id=booking.id,
                     context_data={
+                        'title': 'Booking Confirmed',
+                        'body': f"Your booking for '{class_name}' on {session.start_at.strftime('%a, %b %d at %I:%M %p') if session.start_at else ''} has been confirmed.",
                         'client_name': target_client.profile.first_name if hasattr(target_client, 'profile') else target_client.email,
-                        'class_name': session.template.name,
+                        'class_name': class_name,
                         'class_time': str(session.start_at),
                         'gym_name': gym_name,
+                        'booking_id': str(booking.id),
+                        'session_id': str(session.id),
+                        'idempotency_key': f"booking_confirmed:{target_client.id}:{booking.id}:{_uuid.uuid4().hex}",
                     }
                 ))
             except Exception:
@@ -1935,19 +1945,43 @@ class BookingViewSet(viewsets.ModelViewSet):
         notify_session_booking_activity(booking, action='cancelled', actor=request.user)
 
         try:
+            import uuid as _uuid
             from apps.notifications.services import NotificationService
             from apps.notifications.events import BookingCancelledEvent
             client_name = booking.client.profile.first_name if hasattr(booking.client, 'profile') and booking.client.profile else booking.client.email
             t_id = booking.tenant_id or (booking_tenant.id if hasattr(booking_tenant, 'id') else booking_tenant)
             if t_id:
+                class_name = session.template.name if session.template else 'Class'
+                time_label = session.start_at.strftime('%a, %b %d at %I:%M %p') if getattr(session, 'start_at', None) else ''
+                cleaned_reason = str(cancellation_reason or '').strip()
+                was_refunded = bool(should_refund and credits_refunded > 0)
+
+                body_parts = [
+                    f"Your booking for '{class_name}' on {time_label} has been cancelled."
+                    if time_label else f"Your booking for '{class_name}' has been cancelled."
+                ]
+                if cleaned_reason:
+                    reason_text = cleaned_reason if cleaned_reason.endswith(('.', '!', '?')) else f"{cleaned_reason}."
+                    body_parts.append(f"Reason: {reason_text}")
+                if was_refunded:
+                    body_parts.append("Your credits have been refunded.")
+
                 NotificationService.handle_event(BookingCancelledEvent(
                     tenant_id=t_id,
                     recipient_id=booking.client_id,
                     entity_id=booking.id,
                     context_data={
+                        'title': 'Booking Cancelled',
+                        'body': ' '.join(body_parts),
                         'client_name': client_name,
-                        'class_name': session.template.name if session.template else 'Class',
+                        'class_name': class_name,
                         'class_time': str(session.start_at),
+                        'booking_id': str(booking.id),
+                        'session_id': str(session.id),
+                        'cancellation_reason': cleaned_reason,
+                        'refunded': was_refunded,
+                        'credits_refunded': credits_refunded,
+                        'idempotency_key': f"booking_cancelled:{booking.client_id}:{booking.id}:{_uuid.uuid4().hex}",
                     }
                 ))
         except Exception:
@@ -2283,6 +2317,7 @@ class WaitlistViewSet(viewsets.ModelViewSet):
         self._reindex_waitlist(session)
 
         try:
+            import uuid as _uuid
             from apps.notifications.services import NotificationService
             from apps.notifications.events import BookingConfirmedEvent
             NotificationService.handle_event(BookingConfirmedEvent(
@@ -2294,6 +2329,7 @@ class WaitlistViewSet(viewsets.ModelViewSet):
                     'class_name': session.template.name,
                     'class_time': str(session.start_at),
                     'gym_name': getattr(booking_tenant, 'name', ''),
+                    'idempotency_key': f"booking_confirmed:{target_client.id}:{booking.id}:{_uuid.uuid4().hex}",
                 },
             ))
         except Exception:

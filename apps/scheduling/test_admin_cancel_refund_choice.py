@@ -242,3 +242,81 @@ class AdminCancelRefundChoiceTestCase(TestCase):
         self.assertEqual(r_no.data["credits_refunded"], 0)
         self.pkg.refresh_from_db()
         self.assertEqual(self.pkg.credits_remaining, 9)  # unchanged
+
+    def test_client_notifications_include_reason_refund_status_and_work_on_repeated_cycles(self):
+        from apps.notifications.models import NotificationInbox
+
+        session = self._make_session(hours_from_now=48, credit_cost=1)
+
+        # Cycle 1: Admin books on client's behalf, then Admin cancels with reason + refund_credits=True
+        b1 = self.owner_api.post(
+            "/api/v1/scheduling/bookings/",
+            {"session": str(session.id), "client": str(self.member.id)},
+            format="json",
+        )
+        self.assertEqual(b1.status_code, 201, b1.data)
+        booking_id = b1.data["id"]
+
+        c1 = self.owner_api.post(
+            f"/api/v1/scheduling/bookings/{booking_id}/cancel/",
+            {"refund_credits": True, "reason": "Coach had an emergency"},
+            format="json",
+        )
+        self.assertEqual(c1.status_code, 200, c1.data)
+
+        notifs = list(
+            NotificationInbox.all_objects.filter(recipient=self.member).order_by("created_at")
+        )
+        self.assertEqual(len(notifs), 2)
+        self.assertEqual(notifs[0].title, "Booking Confirmed")
+        self.assertEqual(notifs[1].title, "Booking Cancelled")
+        self.assertIn("Coach had an emergency", notifs[1].body)
+        self.assertIn("Your credits have been refunded.", notifs[1].body)
+        self.assertEqual(notifs[1].action_payload.get("cancellation_reason"), "Coach had an emergency")
+        self.assertTrue(notifs[1].action_payload.get("refunded"))
+
+        # Cycle 2: Client re-books SAME session, then Admin cancels with reason + refund_credits=False
+        b2 = self.member_api.post(
+            "/api/v1/scheduling/bookings/",
+            {"session": str(session.id)},
+            format="json",
+        )
+        self.assertEqual(b2.status_code, 201, b2.data)
+        self.assertEqual(b2.data["id"], booking_id)  # Reuses same Booking row!
+
+        c2 = self.owner_api.post(
+            f"/api/v1/scheduling/bookings/{booking_id}/cancel/",
+            {"refund_credits": False, "reason": "Late policy violation"},
+            format="json",
+        )
+        self.assertEqual(c2.status_code, 200, c2.data)
+
+        notifs = list(
+            NotificationInbox.all_objects.filter(recipient=self.member).order_by("created_at")
+        )
+        self.assertEqual(len(notifs), 4)
+        self.assertEqual(notifs[2].title, "Booking Confirmed")
+        self.assertEqual(notifs[3].title, "Booking Cancelled")
+        self.assertIn("Late policy violation", notifs[3].body)
+        self.assertNotIn("refund", notifs[3].body.lower())
+        self.assertFalse(notifs[3].action_payload.get("refunded"))
+
+        # Cycle 3: Client re-books SAME session a 3rd time, then Client cancels (early -> auto-refund)
+        b3 = self.member_api.post(
+            "/api/v1/scheduling/bookings/",
+            {"session": str(session.id)},
+            format="json",
+        )
+        self.assertEqual(b3.status_code, 201, b3.data)
+
+        c3 = self.member_api.delete(f"/api/v1/scheduling/bookings/{booking_id}/")
+        self.assertEqual(c3.status_code, 200, c3.data)
+
+        notifs = list(
+            NotificationInbox.all_objects.filter(recipient=self.member).order_by("created_at")
+        )
+        self.assertEqual(len(notifs), 6)
+        self.assertEqual(notifs[4].title, "Booking Confirmed")
+        self.assertEqual(notifs[5].title, "Booking Cancelled")
+        self.assertIn("Your credits have been refunded.", notifs[5].body)
+        self.assertNotIn("Reason:", notifs[5].body)

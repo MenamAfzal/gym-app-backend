@@ -1082,14 +1082,25 @@ def cancel_session_bookings_and_refund(session, refund_credits: bool = True):
                 if hasattr(booking.client, 'profile') and booking.client.profile and booking.client.profile.first_name:
                     client_name = booking.client.profile.first_name
 
+                class_name = session.template.name if session.template else "Class"
+                sess_body = (
+                    f"Your class '{class_name}' has been cancelled. Your credits have been refunded."
+                    if refund_credits
+                    else f"Your class '{class_name}' has been cancelled."
+                )
+                import uuid as _uuid
                 NotificationService.handle_event(SessionCancelledEvent(
                     tenant_id=booking.tenant_id,
                     recipient_id=booking.client_id,
                     entity_id=booking.id,
                     context_data={
+                        'title': 'Class Cancelled',
+                        'body': sess_body,
                         'client_name': client_name,
-                        'class_name': session.template.name if session.template else "Class",
+                        'class_name': class_name,
                         'class_time': str(session.start_at),
+                        'refunded': bool(refund_credits),
+                        'idempotency_key': f"session_cancelled:{booking.client_id}:{booking.id}:{_uuid.uuid4().hex}",
                     }
                 ))
             except Exception as e:

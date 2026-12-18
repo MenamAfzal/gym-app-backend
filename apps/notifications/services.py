@@ -307,6 +307,15 @@ class NotificationService:
                 from apps.notifications.models import DeliveryPolicy
                 delivery_policy = DeliveryPolicy.PUSH_AND_EMAIL
                 is_mandatory = True
+            if event.event_type == 'booking_cancelled' and event.context_data:
+                reason = str(event.context_data.get('cancellation_reason') or '').strip()
+                if reason and reason not in body:
+                    sep = '' if body.endswith(('.', '!', '?')) else '.'
+                    reason_text = reason if reason.endswith(('.', '!', '?')) else f"{reason}."
+                    body = f"{body}{sep} Reason: {reason_text}"
+                if event.context_data.get('refunded') and 'refund' not in body.lower():
+                    sep = '' if body.endswith(('.', '!', '?')) else '.'
+                    body = f"{body}{sep} Your credits have been refunded."
         else:
             title, body, priority, notification_type, delivery_policy, is_mandatory = \
                 NotificationService._system_defaults(event)
@@ -344,7 +353,7 @@ class NotificationService:
 
         # Create inbox item
         with transaction.atomic():
-            inbox_item = NotificationInbox.objects.create(
+            inbox_item = NotificationInbox.all_objects.create(
                 tenant=tenant,
                 recipient=recipient,
                 title=title,
