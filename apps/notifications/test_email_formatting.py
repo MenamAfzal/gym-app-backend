@@ -73,3 +73,37 @@ class EmailSeriesFormattingTestCase(TestCase):
         self.assertIn('<a href="https://fitverx.com/portal">Open Portal</a>', html_out)
         self.assertNotIn("<script>", html_out)
         self.assertNotIn("alert('xss')", html_out)
+
+    def test_html_template_placeholder_substitution_and_multipart_email(self):
+        from apps.notifications.templates_engine import TemplateRenderer
+
+        saved_html = (
+            "<p>Hi <i>{{first_name}}</i>,</p>\n"
+            "<p>Welcome to {{studio_name}}, we're really glad you've joined us.</p>\n"
+            "<ul>\n"
+            "  <li>Turn up</li>\n"
+            "  <li>Follow the session</li>\n"
+            "</ul>\n"
+            '<p><a href="https://youtube.com/">https://youtube.com/</a></p>'
+        )
+        rendered = TemplateRenderer.render(
+            saved_html,
+            {"first_name": "Alice", "studio_name": "FitVerx Studio"},
+        )
+        ok, _ = EmailProvider.send("alice@example.com", "Welcome", rendered)
+        self.assertTrue(ok)
+
+        sent = mail.outbox[-1]
+        # Plain-text part has no raw HTML tags
+        self.assertNotIn("<p>", sent.body)
+        self.assertNotIn("<i>", sent.body)
+        self.assertIn("Hi Alice,", sent.body)
+        self.assertIn("Welcome to FitVerx Studio", sent.body)
+
+        # HTML part preserves real tags (not escaped as &lt;p&gt;) and substituted values
+        html_part, mimetype = sent.alternatives[0]
+        self.assertEqual(mimetype, "text/html")
+        self.assertNotIn("&lt;p&gt;", html_part)
+        self.assertIn("<p>Hi <i>Alice</i>,</p>", html_part)
+        self.assertIn("<li>Turn up</li>", html_part)
+        self.assertIn('<a href="https://youtube.com/">https://youtube.com/</a>', html_part)

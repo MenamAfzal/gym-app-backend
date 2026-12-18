@@ -17,6 +17,12 @@ Usage:
 """
 
 
+import re
+
+
+_PLACEHOLDER_RE = re.compile(r'\{\{\s*([a-zA-Z0-9_]+)\s*\}\}')
+
+
 class _SafeDict(dict):
     """
     A dict subclass that returns an empty string for missing keys
@@ -72,14 +78,14 @@ class TemplateRenderer:
         if not template_str:
             return ''
 
-        # Convert {{variable}} → {variable} for Python format_map
-        python_template = template_str.replace('{{', '{').replace('}}', '}')
+        safe_ctx = context if isinstance(context, dict) else {}
 
-        try:
-            return python_template.format_map(_SafeDict(context))
-        except (ValueError, KeyError):
-            # Malformed template — return original as fallback
-            return template_str
+        def _replace(match):
+            key = match.group(1)
+            val = safe_ctx.get(key)
+            return '' if val is None else str(val)
+
+        return _PLACEHOLDER_RE.sub(_replace, template_str)
 
     @staticmethod
     def render_pair(
