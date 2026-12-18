@@ -15,6 +15,7 @@ Push delivery: per device (DeliveryRecord.device is set)
 Email delivery: per recipient (DeliveryRecord.device is NULL, email_address is set)
 """
 import logging
+import re
 from django.utils import timezone
 from django.core.mail import EmailMultiAlternatives
 from django.conf import settings
@@ -87,6 +88,202 @@ class PushProvider:
 
 # Email Provider
 
+_HTML_TAG_RE = re.compile(
+    r'<\s*(p|br|div|ul|ol|li|a|strong|b|em|i|u|h[1-6]|span|blockquote|hr|table)\b',
+    re.IGNORECASE,
+)
+_UNSAFE_BLOCK_RE = re.compile(r'<\s*(script|style|iframe|object|embed)[^>]*>.*?<\s*/\s*\1\s*>', re.IGNORECASE | re.DOTALL)
+_EVENT_HANDLER_RE = re.compile(r'\s+on[a-z]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)', re.IGNORECASE)
+_JS_PROTOCOL_RE = re.compile(r'(href|src)\s*=\s*(["\'])\s*javascript:[^"\']*\2', re.IGNORECASE)
+_MD_LINK_RE = re.compile(r'\[([^\]]+)\]\((https?://[^\s)]+)\)')
+_BARE_URL_RE = re.compile(r'(?<!["\'>=])((?:https?://|www\.)[^\s<>"\']+)', re.IGNORECASE)
+_BOLD_RE = re.compile(r'\*\*(.+?)\*\*')
+_ITALIC_RE = re.compile(r'(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)')
+_BULLET_LINE_RE = re.compile(r'^\s*(?:[•\-\*–—])\s+(.*)$')
+_ORDERED_LINE_RE = re.compile(r'^\s*\d+[.)]\s+(.*)$')
+
+
+def _linkify_escaped_text(text: str) -> str:
+    """
+    Converts Markdown links [label](url), bare http(s):// / www. URLs,
+    **bold**, and *italic* inside already HTML-escaped text into safe HTML.
+    """
+    placeholders = {}
+
+    def _stash(html_fragment: str) -> str:
+        key = f"\x00LINK{len(placeholders)}\x00"
+        placeholders[key] = html_fragment
+        return key
+
+    # 1. Markdown links [label](https://...)
+    def _replace_md_link(match):
+        label = match.group(1)
+        url = match.group(2)
+        return _stash(
+            f'<a href="{url}" target="_blank" rel="noopener noreferrer" '
+            f'style="color:#2563eb;text-decoration:underline;">{label}</a>'
+        )
+
+    out = _MD_LINK_RE.sub(_replace_md_link, text)
+
+    # 2. Bare URLs (strip trailing sentence punctuation from href)
+    def _replace_bare_url(match):
+        raw_url = match.group(1)
+        trailing = ''
+        while raw_url and raw_url[-1] in '.,;:!?)]}':
+            trailing = raw_url[-1] + trailing
+            raw_url = raw_url[:-1]
+        if not raw_url:
+            return match.group(0)
+        href = raw_url if raw_url.lower().startswith(('http://', 'https://')) else f'https://{raw_url}'
+        return _stash(
+            f'<a href="{href}" target="_blank" rel="noopener noreferrer" '
+            f'style="color:#2563eb;text-decoration:underline;">{raw_url}</a>'
+        ) + trailing
+
+    out = _BARE_URL_RE.sub(_replace_bare_url, out)
+
+    # 3. Inline **bold** and *italic*
+    out = _BOLD_RE.sub(r'<strong>\1</strong>', out)
+    out = _ITALIC_RE.sub(r'<em>\1</em>', out)
+
+    # 4. Restore stashed <a> tags
+    for key, fragment in placeholders.items():
+        out = out.replace(key, fragment)
+    return out
+
+
+def _linkify_html_text_nodes(html_str: str) -> str:
+    """
+    Linkifies bare URLs in HTML text nodes while leaving existing <a> tags
+    and HTML tag attributes untouched.
+    """
+    tokens = re.split(r'(<[^>]+>)', html_str)
+    inside_anchor = False
+    result = []
+    for token in tokens:
+        if token.startswith('<'):
+            lower = token.lower()
+            if re.match(r'^<\s*a\b', lower):
+                inside_anchor = True
+            elif re.match(r'^<\s*/\s*a\s*>', lower):
+                inside_anchor = False
+            result.append(token)
+        else:
+            if not inside_anchor and token:
+                def _repl(match):
+                    raw_url = match.group(1)
+                    trailing = ''
+                    while raw_url and raw_url[-1] in '.,;:!?)]}':
+                        trailing = raw_url[-1] + trailing
+                        raw_url = raw_url[:-1]
+                    if not raw_url:
+                        return match.group(0)
+                    href = raw_url if raw_url.lower().startswith(('http://', 'https://')) else f'https://{raw_url}'
+                    return (
+                        f'<a href="{href}" target="_blank" rel="noopener noreferrer" '
+                        f'style="color:#2563eb;text-decoration:underline;">{raw_url}</a>{trailing}'
+                    )
+                token = _BARE_URL_RE.sub(_repl, token)
+            result.append(token)
+    return ''.join(result)
+
+
+def format_email_body_to_html(body: str) -> tuple[str, str]:
+    """
+    Converts a saved email template body (plain text, Markdown-style, or rich HTML)
+    into email-safe HTML preserving line breaks, paragraphs, bullet/numbered lists,
+    inline formatting, and clickable links.
+
+    Returns:
+        (plain_text_fallback, inner_html)
+    """
+    import html as html_lib
+    from django.utils.html import strip_tags
+
+    normalized = (body or '').replace('\r\n', '\n').replace('\r', '\n')
+    if not normalized.strip():
+        return '', ''
+
+    # Case A: Rich HTML saved by a WYSIWYG editor
+    if _HTML_TAG_RE.search(normalized):
+        safe_html = _UNSAFE_BLOCK_RE.sub('', normalized)
+        safe_html = _EVENT_HANDLER_RE.sub('', safe_html)
+        safe_html = _JS_PROTOCOL_RE.sub(r'\1=\2#\2', safe_html)
+        safe_html = _linkify_html_text_nodes(safe_html)
+        plain_text = strip_tags(
+            re.sub(r'<\s*br\s*/?\s*>', '\n', safe_html, flags=re.IGNORECASE)
+        ).strip()
+        wrapped = (
+            "<div style='font-size:15px;color:#374151;line-height:1.6;'>"
+            f"{safe_html}"
+            "</div>"
+        )
+        return plain_text, wrapped
+
+    # Case B: Plain text / Markdown-style template
+    blocks = []
+    paragraph_lines = []
+    list_type = None  # 'ul' or 'ol'
+    list_items = []
+
+    def _flush_paragraph():
+        if paragraph_lines:
+            joined = '<br>'.join(
+                _linkify_escaped_text(html_lib.escape(ln)) for ln in paragraph_lines
+            )
+            blocks.append(
+                f"<p style='font-size:15px;color:#374151;line-height:1.6;margin:0 0 14px 0;'>{joined}</p>"
+            )
+            paragraph_lines.clear()
+
+    def _flush_list():
+        nonlocal list_type
+        if list_items and list_type:
+            items_html = ''.join(
+                f"<li style='margin:0 0 6px 0;'>{_linkify_escaped_text(html_lib.escape(it))}</li>"
+                for it in list_items
+            )
+            blocks.append(
+                f"<{list_type} style='margin:0 0 14px 0;padding-left:22px;color:#374151;font-size:15px;line-height:1.6;'>"
+                f"{items_html}</{list_type}>"
+            )
+            list_items.clear()
+            list_type = None
+
+    for line in normalized.split('\n'):
+        if not line.strip():
+            _flush_paragraph()
+            _flush_list()
+            continue
+
+        bullet_match = _BULLET_LINE_RE.match(line)
+        if bullet_match:
+            _flush_paragraph()
+            if list_type == 'ol':
+                _flush_list()
+            list_type = 'ul'
+            list_items.append(bullet_match.group(1).strip())
+            continue
+
+        ordered_match = _ORDERED_LINE_RE.match(line)
+        if ordered_match:
+            _flush_paragraph()
+            if list_type == 'ul':
+                _flush_list()
+            list_type = 'ol'
+            list_items.append(ordered_match.group(1).strip())
+            continue
+
+        _flush_list()
+        paragraph_lines.append(line)
+
+    _flush_paragraph()
+    _flush_list()
+
+    return normalized, ''.join(blocks)
+
+
 class EmailProvider:
     """
     Wraps Django's email backend for notification email delivery.
@@ -105,7 +302,7 @@ class EmailProvider:
         Args:
             to_email: Recipient email address
             subject: Email subject line
-            body: Plain text body (also used as HTML fallback)
+            body: Plain text, Markdown-style, or HTML template body
 
         Returns:
             (success, response_data)
@@ -114,16 +311,13 @@ class EmailProvider:
             import html as html_lib
             from_email = getattr(settings, 'DEFAULT_FROM_EMAIL', 'no-reply@example.com')
 
+            plain_body, body_html = format_email_body_to_html(body)
+
             msg = EmailMultiAlternatives(
                 subject=subject,
-                body=body,
+                body=plain_body,
                 from_email=from_email,
                 to=[to_email],
-            )
-            paragraphs_html = "".join(
-                f"<p style='font-size:15px;color:#374151;line-height:1.6;margin:0 0 14px 0;'>{html_lib.escape(line)}</p>"
-                for line in (body or "").split("\n\n")
-                if line.strip()
             )
             html_content = (
                 "<!DOCTYPE html><html><body style='margin:0;padding:0;background-color:#f4f6f9;"
@@ -132,7 +326,7 @@ class EmailProvider:
                 "<div style='max-width:560px;margin:0 auto;background:#ffffff;border-radius:12px;"
                 "padding:32px;box-shadow:0 2px 8px rgba(0,0,0,0.06);'>"
                 f"<h2 style='margin:0 0 20px 0;font-size:20px;font-weight:700;color:#111827;'>{html_lib.escape(subject)}</h2>"
-                f"{paragraphs_html}"
+                f"{body_html}"
                 "</div></div></body></html>"
             )
             msg.attach_alternative(html_content, "text/html")
