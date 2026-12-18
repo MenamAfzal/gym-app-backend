@@ -15,7 +15,7 @@ SCHEDULING_RESOURCE_MAP = {
     'staff-location': 'locations',
     'class-template': 'classes',
     'class-subtype': 'classes',
-    'recurrence-rule': 'classes',
+    'recurrence-rule': 'sessions',
     'modality': 'classes',
     'modalities': 'classes',
     'session': 'sessions',

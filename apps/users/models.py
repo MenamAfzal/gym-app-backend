@@ -371,7 +371,8 @@ class ManagerPermissionPolicy(UUIDMixin, TimestampMixin, TenantMixin):
             return True
         app_perms = self.permissions.get(app, {})
         resource_perms = app_perms.get(resource, [])
-        return '*' in resource_perms or action in resource_perms
+        normalized_perms = {str(a).strip().lower() for a in resource_perms}
+        return '*' in normalized_perms or str(action).strip().lower() in normalized_perms
 
     def has_any_app_permission(self, app: str) -> bool:
         if self.has_full_access:

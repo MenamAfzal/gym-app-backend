@@ -242,3 +242,50 @@ class ManagerDefaultReadAPIsTestCase(TestCase):
             self.mgr_api.post(f"/api/v1/payments/billing/payments/{self.package.id}/refund-request/", {}, format="json").status_code,
             status.HTTP_403_FORBIDDEN,
         )
+
+    def test_manager_with_sessions_create_can_create_single_and_recurring_sessions(self):
+        start_dt = (timezone.now() + timedelta(days=5)).replace(hour=10, minute=0, second=0, microsecond=0)
+        end_dt = start_dt + timedelta(hours=1)
+        single_payload = {
+            "template": str(self.template.id),
+            "room": str(self.room.id),
+            "staff": str(self.trainer.id),
+            "start_at": start_dt.isoformat(),
+            "end_at": end_dt.isoformat(),
+            "capacity": 10,
+        }
+        rule_start = (timezone.now() + timedelta(days=10)).date()
+        rule_end = rule_start + timedelta(days=7)
+        weekday = rule_start.strftime("%A").lower()
+        recurring_payload = {
+            "template": str(self.template.id),
+            "room": str(self.room.id),
+            "staff": str(self.trainer.id),
+            "days_of_week": [weekday],
+            "start_time": "14:00:00",
+            "start_date": rule_start.isoformat(),
+            "end_date": rule_end.isoformat(),
+        }
+
+        # 1. Without scheduling.sessions.create -> 403 on both single & recurring session creation
+        self.assertEqual(
+            self.mgr_api.post("/api/v1/scheduling/sessions/", single_payload, format="json").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.mgr_api.post("/api/v1/scheduling/recurrence-rules/", recurring_payload, format="json").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # 2. With ONLY scheduling.sessions.create (no scheduling.classes permission) -> 201 on both
+        PermissionService.update_policy(
+            self.manager,
+            self.tenant,
+            permissions_data={"scheduling": {"sessions": ["create"]}},
+            has_full_access=False,
+        )
+        resp_single = self.mgr_api.post("/api/v1/scheduling/sessions/", single_payload, format="json")
+        self.assertEqual(resp_single.status_code, status.HTTP_201_CREATED, resp_single.data)
+
+        resp_recurring = self.mgr_api.post("/api/v1/scheduling/recurrence-rules/", recurring_payload, format="json")
+        self.assertEqual(resp_recurring.status_code, status.HTTP_201_CREATED, resp_recurring.data)

@@ -768,7 +768,7 @@ class RecurrenceRuleViewSet(viewsets.ModelViewSet):
     queryset = RecurrenceRule.all_objects.all()
     serializer_class = RecurrenceRuleSerializer
     permission_app = 'scheduling'
-    permission_resource = 'classes'
+    permission_resource = 'sessions'
     permission_classes = [IsOwnerOrManager]
 
     def get_queryset(self):
