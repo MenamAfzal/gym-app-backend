@@ -71,6 +71,8 @@ SCHEDULING_ACTION_MAP = {
     'stats': 'view',
     'fill_rate': 'view',
     'eligible_substitutes': 'view',
+    'event_session_eligible_substitutes': 'view',
+    'substitute_event_session': 'edit',
     'availability': 'view',
     'roster': 'roster',
     'enroll': 'roster',

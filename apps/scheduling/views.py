@@ -4129,7 +4129,7 @@ class EventViewSet(viewsets.ModelViewSet):
     def substitute_event_session(self, request, pk=None, session_id=None):
         event = self.get_object()
         event_session = get_object_or_404(
-            EventSession.all_objects.select_for_update().select_related('event', 'event__location', 'instructor'),
+            EventSession.all_objects.select_for_update(of=('self',)).select_related('event', 'event__location', 'instructor'),
             id=session_id,
             event=event,
         )
