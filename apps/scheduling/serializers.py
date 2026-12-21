@@ -14,10 +14,31 @@ from .models import (
 from apps.users.models import User, UserRole
 
 class LocationSerializer(serializers.ModelSerializer):
+    is_primary = serializers.SerializerMethodField()
+    is_paused = serializers.SerializerMethodField()
+    pause_reason = serializers.SerializerMethodField()
+
     class Meta:
         model = Location
-        fields = ['id', 'name', 'address', 'timezone', 'phone', 'created_at']
-        read_only_fields = ['id', 'created_at']
+        fields = ['id', 'name', 'address', 'timezone', 'phone', 'is_primary', 'is_paused', 'pause_reason', 'created_at']
+        read_only_fields = ['id', 'is_primary', 'is_paused', 'pause_reason', 'created_at']
+
+    def get_is_primary(self, obj):
+        from .location_entitlement import get_primary_location_id
+        primary_id = get_primary_location_id(obj.tenant)
+        return primary_id is not None and str(obj.id) == str(primary_id)
+
+    def get_is_paused(self, obj):
+        from .location_entitlement import is_location_paused
+        return is_location_paused(obj, tenant=obj.tenant)
+
+    def get_pause_reason(self, obj):
+        from .location_entitlement import is_location_paused, get_paused_location_message
+        if not is_location_paused(obj, tenant=obj.tenant):
+            return None
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
+        return get_paused_location_message(user)
 
 
 class RoomSerializer(serializers.ModelSerializer):

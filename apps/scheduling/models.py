@@ -22,6 +22,10 @@ class Location(UUIDMixin, TimestampMixin, TenantMixin):
     address = models.TextField()
     timezone = models.CharField(max_length=100, default='UTC', help_text="Timezone name, e.g. 'America/New_York'")
     phone = models.CharField(max_length=20, blank=True)
+    is_primary = models.BooleanField(
+        default=False,
+        help_text="Marks the gym's primary/default location that remains active even if Multi-Location expires.",
+    )
 
     def __str__(self):
         return f"{self.name} ({self.tenant.name if self.tenant else 'No Tenant'})"

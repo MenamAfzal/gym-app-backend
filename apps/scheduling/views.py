@@ -35,6 +35,7 @@ from .serializers import (
     EventSessionSerializer, EventEnrollmentSerializer, EventEnrollRequestSerializer, EventRosterSerializer,
     TenantBookingSettingsSerializer, FreeCreditGrantSerializer, FreeCreditGrantCreateSerializer
 )
+from .location_entitlement import PausedLocationGuardMixin, assert_location_active
 from .services import (
     create_layout, update_layout, change_booking_spot, SpotUnavailableError,
     check_staff_availability_conflict, deduct_free_credit_grant, refund_free_credit_grant,
@@ -198,29 +199,60 @@ class LocationViewSet(viewsets.ModelViewSet):
         return [IsAuthenticated()]
 
     def get_queryset(self):
+        from .location_entitlement import get_active_location_ids
         qs = Location.objects.all()
         user = self.request.user
+        tenant = getattr(self.request, 'tenant', None) or getattr(user, 'tenant', None)
+        is_platform_admin = getattr(user, 'is_superuser', False) or getattr(user, 'role', None) == UserRole.PLATFORM_ADMIN
+
         if getattr(user, 'role', None) in [UserRole.TRAINER, UserRole.FRONT_DESK]:
             qs = qs.filter(location_staff__staff=user).distinct()
         elif getattr(user, 'role', None) == UserRole.GYM_MANAGER:
             from apps.users.permission_service import PermissionService
-            manager_loc_ids = PermissionService.get_manager_location_ids(user)
+            if self.action == 'list':
+                manager_loc_ids = PermissionService.get_manager_location_ids(user)
+            else:
+                manager_loc_ids = PermissionService.get_manager_location_ids(user, include_paused=True)
             if manager_loc_ids is not None:
                 qs = qs.filter(id__in=manager_loc_ids)
+
+        if self.action == 'list' and not is_platform_admin:
+            include_paused = str(self.request.query_params.get('include_paused', '')).strip().lower() in ('true', '1', 'yes')
+            if not include_paused:
+                active_ids = get_active_location_ids(tenant)
+                if active_ids is not None:
+                    qs = qs.filter(id__in=active_ids)
         return qs
 
+    def get_object(self):
+        obj = super().get_object()
+        if self.action in ('retrieve', 'update', 'partial_update', 'destroy'):
+            from .location_entitlement import assert_location_active
+            tenant = getattr(self.request, 'tenant', None) or getattr(obj, 'tenant', None)
+            assert_location_active(obj, user=self.request.user, tenant=tenant)
+        return obj
+
     def perform_create(self, serializer):
-        tenant = getattr(self.request, 'tenant', None) or getattr(self.request.user, 'tenant', None)
-        location = serializer.save(tenant=tenant)
+        from rest_framework.exceptions import PermissionDenied
+        from .location_entitlement import is_multi_location_restricted
         user = self.request.user
+        tenant = getattr(self.request, 'tenant', None) or getattr(user, 'tenant', None)
+        is_platform_admin = getattr(user, 'is_superuser', False) or getattr(user, 'role', None) == UserRole.PLATFORM_ADMIN
+        existing_count = Location.all_objects.filter(tenant=tenant).count() if tenant else 0
+        if not is_platform_admin and existing_count >= 1 and is_multi_location_restricted(tenant):
+            raise PermissionDenied(
+                "Your current plan only supports 1 location. Please purchase or renew the Multi-Location feature in Billing to add additional locations."
+            )
+        location = serializer.save(tenant=tenant, is_primary=(existing_count == 0))
         if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
             StaffLocation.objects.get_or_create(staff=user, location=location, tenant=tenant)
 
 
-class RoomViewSet(viewsets.ModelViewSet):
+class RoomViewSet(PausedLocationGuardMixin, viewsets.ModelViewSet):
     queryset = Room.all_objects.all()
     serializer_class = RoomSerializer
     permission_classes = [IsAuthenticated]
+    location_filter_field = 'location_id'
 
     def get_permissions(self):
         if self.action in ['create', 'update', 'partial_update', 'destroy', 'restore']:
@@ -500,9 +532,10 @@ class RoomLayoutViewSet(viewsets.ModelViewSet):
         return Response(ClassSessionSerializer(sessions, many=True, context={'request': request}).data)
 
 
-class StaffLocationViewSet(viewsets.ModelViewSet):
+class StaffLocationViewSet(PausedLocationGuardMixin, viewsets.ModelViewSet):
     queryset = StaffLocation.all_objects.all()
     serializer_class = StaffLocationSerializer
+    location_filter_field = 'location_id'
 
     def get_permissions(self):
         if self.action in ['list', 'retrieve']:
@@ -542,12 +575,13 @@ class StaffLocationViewSet(viewsets.ModelViewSet):
         return super().destroy(request, *args, **kwargs)
 
 
-class StaffAvailabilityViewSet(viewsets.ModelViewSet):
+class StaffAvailabilityViewSet(PausedLocationGuardMixin, viewsets.ModelViewSet):
     queryset = StaffAvailability.all_objects.all()
     serializer_class = StaffAvailabilitySerializer
     permission_app = 'scheduling'
     permission_resource = 'staff_availability'
     permission_classes = [IsAuthenticated]
+    location_filter_field = 'location_id'
 
     def get_permissions(self):
         user = getattr(self.request, 'user', None)
@@ -735,10 +769,11 @@ class StaffAvailabilityViewSet(viewsets.ModelViewSet):
         return response
 
 
-class ClassTemplateViewSet(viewsets.ModelViewSet):
+class ClassTemplateViewSet(PausedLocationGuardMixin, viewsets.ModelViewSet):
     queryset = ClassTemplate.all_objects.all()
     serializer_class = ClassTemplateSerializer
     permission_classes = [IsOwnerOrManager]
+    location_filter_field = 'location_id'
 
     def get_queryset(self):
         qs = ClassTemplate.objects.select_related('location', 'class_subtype')
@@ -764,12 +799,13 @@ class ClassTemplateViewSet(viewsets.ModelViewSet):
         serializer.save(tenant=tenant)
 
 
-class RecurrenceRuleViewSet(viewsets.ModelViewSet):
+class RecurrenceRuleViewSet(PausedLocationGuardMixin, viewsets.ModelViewSet):
     queryset = RecurrenceRule.all_objects.all()
     serializer_class = RecurrenceRuleSerializer
     permission_app = 'scheduling'
     permission_resource = 'sessions'
     permission_classes = [IsOwnerOrManager]
+    location_filter_field = 'template__location_id'
 
     def get_queryset(self):
         qs = RecurrenceRule.objects.select_related('template', 'room', 'staff', 'staff__profile')
@@ -784,12 +820,14 @@ class RecurrenceRuleViewSet(viewsets.ModelViewSet):
     @transaction.atomic
     def perform_create(self, serializer):
         user = self.request.user
+        tpl = serializer.validated_data.get('template')
+        if tpl and getattr(tpl, 'location_id', None):
+            assert_location_active(tpl.location_id, user=user, tenant=getattr(self.request, 'tenant', None) or getattr(user, 'tenant', None))
         if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
             from apps.users.permission_service import PermissionService
             if not PermissionService.has_permission(user, 'scheduling', 'sessions', 'create'):
                 from rest_framework.exceptions import PermissionDenied
                 raise PermissionDenied("You do not have permission to create sessions.")
-            tpl = serializer.validated_data.get('template')
             if tpl and not PermissionService.is_manager_assigned_to_location(user, tpl.location_id):
                 raise serializers.ValidationError({"template": "You are not assigned to this location."})
         rule = serializer.save()
@@ -857,13 +895,14 @@ class RecurrenceRuleViewSet(viewsets.ModelViewSet):
         ClassSession.objects.bulk_create(sessions_to_create)
 
 
-class ClassSessionViewSet(viewsets.ModelViewSet):
+class ClassSessionViewSet(PausedLocationGuardMixin, viewsets.ModelViewSet):
     queryset = ClassSession.all_objects.all()
     serializer_class = ClassSessionSerializer
     permission_app = 'scheduling'
     permission_resource = 'sessions'
     permission_classes = [IsAuthenticated]
     pagination_class = StandardResultsSetPagination
+    location_filter_field = 'template__location_id'
 
     def get_permissions(self):
         user = getattr(self.request, 'user', None)
@@ -937,9 +976,11 @@ class ClassSessionViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         user = self.request.user
+        template = serializer.validated_data.get('template')
+        if template and getattr(template, 'location_id', None):
+            assert_location_active(template.location_id, user=user, tenant=getattr(self.request, 'tenant', None) or getattr(user, 'tenant', None))
         if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
             from apps.users.permission_service import PermissionService
-            template = serializer.validated_data.get('template')
             if template and not PermissionService.is_manager_assigned_to_location(user, template.location_id):
                 raise serializers.ValidationError({"template": "You are not assigned to this location."})
         serializer.save(tenant=getattr(self.request, 'tenant', None) or user.tenant)
@@ -2480,12 +2521,13 @@ class WaitlistViewSet(viewsets.ModelViewSet):
         )
 
 
-class AppointmentViewSet(viewsets.ModelViewSet):
+class AppointmentViewSet(PausedLocationGuardMixin, viewsets.ModelViewSet):
     queryset = Appointment.all_objects.all()
     serializer_class = AppointmentSerializer
     permission_app = 'scheduling'
     permission_resource = 'appointments'
     permission_classes = [IsAuthenticated]
+    location_filter_field = 'location_id'
 
     def get_permissions(self):
         user = getattr(self.request, 'user', None)
@@ -3069,10 +3111,11 @@ class SubstituteRequestViewSet(viewsets.ModelViewSet):
         return Response({"status": "filled", "accepted_by": target_trainer.email})
 
 
-class PackageTypeViewSet(viewsets.ModelViewSet):
+class PackageTypeViewSet(PausedLocationGuardMixin, viewsets.ModelViewSet):
     queryset = PackageType.all_objects.all()
     serializer_class = PackageTypeSerializer
     permission_classes = [IsOwnerOrManager]
+    location_filter_field = 'location_id'
 
     def get_permissions(self):
         if self.action in ['list', 'retrieve']:
@@ -3749,12 +3792,13 @@ class TenantBookingSettingsView(APIView):
 # MINDBODY-STYLE EVENTS & WORKSHOPS VIEWSETS
 # ==============================================================================
 
-class EventViewSet(viewsets.ModelViewSet):
+class EventViewSet(PausedLocationGuardMixin, viewsets.ModelViewSet):
     """
     Mindbody-style Events, Workshops, Seminars, and Series.
     Supports free events and paid events requiring client pass credits.
     """
     queryset = Event.all_objects.all()
+    location_filter_field = 'location_id'
     permission_app = 'scheduling'
     permission_resource = 'events'
     parser_classes = [parsers.MultiPartParser, parsers.FormParser, parsers.JSONParser]
@@ -4294,11 +4338,12 @@ class EventEnrollmentViewSet(viewsets.ReadOnlyModelViewSet):
         })
 
 
-class FreeCreditGrantViewSet(viewsets.ModelViewSet):
+class FreeCreditGrantViewSet(PausedLocationGuardMixin, viewsets.ModelViewSet):
     queryset = FreeCreditGrant.all_objects.all()
     serializer_class = FreeCreditGrantSerializer
     permission_classes = [IsAuthenticated]
     pagination_class = StandardResultsSetPagination
+    location_filter_field = 'location_id'
 
     def get_permissions(self):
         if self.action in ['create', 'grant', 'update', 'partial_update', 'destroy']:

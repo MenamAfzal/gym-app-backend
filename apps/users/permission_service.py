@@ -93,11 +93,12 @@ class PermissionService:
         }
 
     @classmethod
-    def get_manager_location_ids(cls, user):
+    def get_manager_location_ids(cls, user, include_paused: bool = False):
         """
         Returns assigned location IDs for a Gym Manager.
         Returns None for users without manager location restrictions (Owner, Admin, superuser, or non-manager).
         Returns an empty list [] for a Manager with no assigned locations (blocking access to data).
+        Automatically excludes locations paused due to an expired Multi-Location feature unless include_paused=True.
         """
         if not user or not user.is_authenticated:
             return []
@@ -113,6 +114,16 @@ class PermissionService:
             loc_ids.update(user.staff_locations.values_list('location_id', flat=True))
         if hasattr(user, 'profile') and user.profile and getattr(user.profile, 'primary_location_id', None):
             loc_ids.add(user.profile.primary_location_id)
+
+        if not include_paused and loc_ids:
+            try:
+                from apps.scheduling.location_entitlement import get_active_location_ids
+                active_ids = get_active_location_ids(getattr(user, 'tenant', None))
+                if active_ids is not None:
+                    active_str_ids = {str(aid) for aid in active_ids}
+                    loc_ids = {lid for lid in loc_ids if str(lid) in active_str_ids}
+            except Exception:
+                pass
 
         return list(loc_ids)
 
