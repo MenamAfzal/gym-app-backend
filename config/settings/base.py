@@ -70,6 +70,7 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'apps.core.middleware.tenant_middleware.TenantMiddleware',  # Tenant resolution
+    'apps.core.middleware.subscription_middleware.SubscriptionEnforcementMiddleware',  # Subscription renewal enforcement
     'apps.core.middleware.logging_middleware.RequestResponseLoggingMiddleware',  # Request/Response Logging
 ]
 

@@ -336,6 +336,7 @@ def stripe_webhook(request):
         _handle_invoice_payment_succeeded(data_object)
     elif event_type == 'invoice.payment_failed':
         try:
+            FeatureBillingService.handle_invoice_payment_failed(data_object)
             from apps.payments.stripe_package_service import StripePackageService
             StripePackageService.handle_invoice_payment_failed(data_object)
         except Exception as exc:
@@ -1109,6 +1110,7 @@ def stripe_checkout_webhook(request):
             logger.exception("Error awarding affiliate renewal points on invoice.payment_succeeded: %s", exc)
     elif event_type == 'invoice.payment_failed':
         try:
+            FeatureBillingService.handle_invoice_payment_failed(data_object)
             from apps.payments.stripe_package_service import StripePackageService
             StripePackageService.handle_invoice_payment_failed(data_object)
             logger.info("invoice.payment_failed handled in checkout webhook.")

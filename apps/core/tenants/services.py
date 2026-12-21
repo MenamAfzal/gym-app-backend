@@ -75,10 +75,13 @@ class TenantEntitlementService:
         """
         entitlements = {}
         
-        # Step 1: Get plan entitlements from active subscription
+        # Step 1: Get plan entitlements from active, non-expired legacy subscription
+        now = timezone.now()
         active_subscription = TenantSubscription.objects.filter(
             tenant=tenant,
             status='active'
+        ).filter(
+            models.Q(ends_at__isnull=True) | models.Q(ends_at__gt=now)
         ).select_related('plan').first()
         
         if active_subscription:
@@ -102,7 +105,6 @@ class TenantEntitlementService:
                     entitlements[bf.code] = True
         
         # Step 3: Apply tenant-specific overrides
-        now = timezone.now()
         overrides = TenantEntitlementOverride.objects.filter(
             tenant=tenant
         ).filter(
@@ -118,12 +120,8 @@ class TenantEntitlementService:
     def get_entitlements(cls, tenant):
         """
         Get entitlements for a tenant (cached or fresh).
-        
-        Args:
-            tenant: Tenant instance
-            
-        Returns:
-            dict: {feature_key: value}
+        Caps cache TTL to the earliest active subscription period end so expired
+        subscriptions are never served stale entitlements (no grace period).
         """
         # Try cache first
         entitlements = cls._get_cached_entitlements(tenant)
@@ -131,7 +129,32 @@ class TenantEntitlementService:
         if entitlements is None:
             # Cache miss - build and cache
             entitlements = cls._build_entitlements(tenant)
-            cls._set_cached_entitlements(tenant, entitlements)
+            ttl = cls.CACHE_TTL
+            try:
+                from apps.payments.models import TenantBillingSubscription
+                now = timezone.now()
+                soonest_end = (
+                    TenantBillingSubscription.all_objects
+                    .filter(
+                        tenant=tenant,
+                        status=TenantBillingSubscription.StatusChoices.ACTIVE,
+                        current_period_end__isnull=False,
+                        current_period_end__gt=now,
+                    )
+                    .order_by('current_period_end')
+                    .values_list('current_period_end', flat=True)
+                    .first()
+                )
+                if soonest_end:
+                    cpe = soonest_end
+                    if timezone.is_naive(cpe):
+                        cpe = timezone.make_aware(cpe, timezone.utc)
+                    seconds_left = int((cpe - now).total_seconds())
+                    ttl = max(1, min(ttl, seconds_left))
+            except Exception:
+                pass
+            cache_key = cls._get_cache_key(tenant.id)
+            cache.set(cache_key, entitlements, ttl)
         
         return entitlements
     

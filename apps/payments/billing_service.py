@@ -517,7 +517,40 @@ class FeatureBillingService:
             )
 
         billing_sub.save(update_fields=["status", "current_period_end", "cancel_at_period_end"])
+        try:
+            from apps.core.tenants.services import TenantEntitlementService
+            TenantEntitlementService.invalidate_tenant_cache(billing_sub.tenant)
+        except Exception:
+            pass
         logger.info("Synced subscription %s -> status=%s", stripe_sub_id, raw_status)
+
+    @classmethod
+    def handle_invoice_payment_failed(cls, invoice_obj: dict) -> None:
+        """
+        Immediately mark TenantBillingSubscription as past_due when a renewal invoice
+        fails (no grace period) and invalidate cached tenant entitlements.
+        """
+        inv = invoice_obj if isinstance(invoice_obj, dict) else (
+            invoice_obj.to_dict() if hasattr(invoice_obj, "to_dict") else {}
+        )
+        from apps.payments.stripe_package_service import StripePackageService
+        stripe_sub_id = StripePackageService.extract_subscription_id_from_invoice(inv) or inv.get("subscription")
+        if not stripe_sub_id:
+            return
+        billing_sub = TenantBillingSubscription.all_objects.select_related("tenant").filter(
+            stripe_subscription_id=stripe_sub_id
+        ).first()
+        if not billing_sub:
+            return
+        if billing_sub.status != TenantBillingSubscription.StatusChoices.PAST_DUE:
+            billing_sub.status = TenantBillingSubscription.StatusChoices.PAST_DUE
+            billing_sub.save(update_fields=["status"])
+        try:
+            from apps.core.tenants.services import TenantEntitlementService
+            TenantEntitlementService.invalidate_tenant_cache(billing_sub.tenant)
+        except Exception:
+            pass
+        logger.info("Subscription %s marked as past_due after invoice.payment_failed.", stripe_sub_id)
 
     @classmethod
     def handle_subscription_deleted(cls, subscription_obj: dict) -> None:
@@ -534,11 +567,16 @@ class FeatureBillingService:
 
         stripe_sub_id = _get(subscription_obj, "id")
         try:
-            billing_sub = TenantBillingSubscription.all_objects.get(
+            billing_sub = TenantBillingSubscription.all_objects.select_related("tenant").get(
                 stripe_subscription_id=stripe_sub_id
             )
             billing_sub.status = TenantBillingSubscription.StatusChoices.CANCELED
             billing_sub.save(update_fields=["status"])
+            try:
+                from apps.core.tenants.services import TenantEntitlementService
+                TenantEntitlementService.invalidate_tenant_cache(billing_sub.tenant)
+            except Exception:
+                pass
             logger.info("Subscription %s marked as canceled.", stripe_sub_id)
         except TenantBillingSubscription.DoesNotExist:
             logger.debug(
