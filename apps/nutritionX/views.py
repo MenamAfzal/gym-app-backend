@@ -647,8 +647,13 @@ class WaterIntakeAPIView(APIView):
         return Response(serializer.data, status=status.HTTP_201_CREATED)
  
  
+from apps.core.permissions import EnforcesManagerPermission
+
+
 class NutritionGoalBulkCreateAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_app = 'nutrition'
+    permission_resource = 'goals'
+    permission_classes = [IsAuthenticated, EnforcesManagerPermission]
     """
     POST: Create goals for multiple users
     GET: Retrieve all users with their goals

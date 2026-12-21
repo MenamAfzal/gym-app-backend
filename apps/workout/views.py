@@ -25,6 +25,7 @@ try:
 except ImportError:
     Session = None
     Booking = None
+from apps.core.permissions import EnforcesManagerPermission
 try:
     from apps.scheduling.permissions import IsGymStaffOrOwner as IsStaffUser
 except ImportError:
@@ -219,7 +220,9 @@ class ProductListCreateAPIView(APIView):
         serializer = ProductSerializer(queryset, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 class WorkoutAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_app = 'workout'
+    permission_resource = 'workouts'
+    permission_classes = [IsAuthenticated, EnforcesManagerPermission]
     def get(self, request):
         user = request.user
         is_gym_staff = user.is_staff or user.is_superuser or getattr(user, 'role', None) in ['gym_owner', 'gym_manager', 'trainer', 'front_desk']
@@ -297,7 +300,9 @@ class WorkoutAPIView(APIView):
             status=status.HTTP_200_OK,
         )
 class CreateWorkoutAPIView(APIView):
-    permission_classes = [IsStaffUser]
+    permission_app = 'workout'
+    permission_resource = 'workouts'
+    permission_classes = [IsAuthenticated, IsStaffUser, EnforcesManagerPermission]
     def post(self, request):
         serializer = WorkoutCreateWithExercisesSerializer(data=request.data)
         if serializer.is_valid():
@@ -305,7 +310,9 @@ class CreateWorkoutAPIView(APIView):
             return Response(WorkoutSerializer(workout, context={"request": request}).data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 class WorkoutDetailAPIView(APIView):
-    permission_classes = [IsAuthenticated, IsStaffUser]
+    permission_app = 'workout'
+    permission_resource = 'workouts'
+    permission_classes = [IsAuthenticated, IsStaffUser, EnforcesManagerPermission]
 
     def get(self, request, pk):
         workout = get_object_or_404(Workout, pk=pk)
@@ -755,7 +762,9 @@ class TodayWorkoutAPIView(APIView):
 
 
 class WorkoutAssignmentListCreateAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_app = 'workout'
+    permission_resource = 'assignments'
+    permission_classes = [IsAuthenticated, EnforcesManagerPermission]
 
     def get(self, request):
         user = request.user
@@ -938,7 +947,9 @@ class LogWeightAPIView(APIView):
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 class LogCompletionAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_app = 'workout'
+    permission_resource = 'workout_logs'
+    permission_classes = [IsAuthenticated, EnforcesManagerPermission]
     def post(self, request):
         serializer = WorkoutLogSerializer(data=request.data)
         if serializer.is_valid():
@@ -1047,7 +1058,9 @@ class StaffCreatedWorkoutsAPIView(APIView):
         serializer = WorkoutSerializer(workouts, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 class StaffClientWorkoutLogListAPIView(APIView):
-    permission_classes = [IsStaffUser]
+    permission_app = 'workout'
+    permission_resource = 'workout_logs'
+    permission_classes = [IsAuthenticated, IsStaffUser, EnforcesManagerPermission]
     def get(self, request):
         """Staff can view completed workout logs of clients (optionally filter by client_id)"""
         client_id = request.query_params.get("client_id")
@@ -1552,7 +1565,9 @@ class createExerice(APIView):
             return Response(Saveserializer(order).data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 class WorkoutExerciseUpdateCreate(APIView):
-    permission_classes = [IsAuthenticated, IsStaffUser]
+    permission_app = 'workout'
+    permission_resource = 'exercises'
+    permission_classes = [IsAuthenticated, IsStaffUser, EnforcesManagerPermission]
     def _update_exercise(self, request, pk, partial=False):
         tenant = getattr(request, 'tenant', None) or getattr(request.user, 'tenant', None)
         if tenant:
@@ -1620,7 +1635,9 @@ class WorkoutExerciseUpdateCreate(APIView):
     def delete(self, request, pk):
         return self._remove_exercise(request, pk)
 class ExerciseFilterAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_app = 'workout'
+    permission_resource = 'exercises'
+    permission_classes = [IsAuthenticated, EnforcesManagerPermission]
     def get(self, request):
         queryset = Exercise.objects.all()
         filters = Q()
@@ -1646,7 +1663,9 @@ class MusicPlaylistListCreateView(APIView):
     GET: List all playlists for the logged-in user.
     POST: Create a new playlist (Triggers 'Let The Music Play' reward).
     """
-    permission_classes = [permissions.IsAuthenticated]
+    permission_app = 'workout'
+    permission_resource = 'playlists'
+    permission_classes = [permissions.IsAuthenticated, EnforcesManagerPermission]
     def get(self, request):
         playlists = MusicPlaylist.objects.filter(created_by=request.user).order_by('-created_at')
         serializer = MusicPlaylistSerializer(playlists, many=True)

@@ -40,6 +40,9 @@ from .utils import (
 )
 
 
+from apps.core.permissions import EnforcesManagerPermission
+
+
 # Permission Classes
 def is_staff_user(user):
     return user.is_authenticated and user.role in [
@@ -50,6 +53,23 @@ class IsClientUser(BasePermission):
     def has_permission(self, request, view):
         return request.user.is_authenticated and request.user.role == UserRole.CLIENT
 
+class IsClientOrPermittedManager(BasePermission):
+    """
+    Allows clients, gym owners, platform admins, and gym managers who hold the
+    view's configured (permission_app, permission_resource, action) grant.
+    """
+    def has_permission(self, request, view):
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated:
+            return False
+        if user.is_superuser or user.is_staff or user.role in [
+            UserRole.CLIENT, UserRole.GYM_OWNER, UserRole.PLATFORM_ADMIN
+        ]:
+            return True
+        if user.role == UserRole.GYM_MANAGER:
+            return EnforcesManagerPermission().has_permission(request, view)
+        return False
+
 class IsStaffUser(BasePermission):
     def has_permission(self, request, view):
         return is_staff_user(request.user)
@@ -57,7 +77,9 @@ class IsStaffUser(BasePermission):
 # --- Staff Suggestion ---
 
 class NutritionGoalBulkCreateAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_app = 'nutrition'
+    permission_resource = 'goals'
+    permission_classes = [IsAuthenticated, EnforcesManagerPermission]
     """
     POST: Create goals for multiple users
     GET: Retrieve all users with their goals
@@ -184,7 +206,9 @@ class FoodSuggestionListCreateAPIView(APIView):
             return Response({'error': 'Suggestion not found'}, status=status.HTTP_404_NOT_FOUND)
 
 class StaffRecipeListCreateAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_app = 'nutrition'
+    permission_resource = 'recipes'
+    permission_classes = [IsAuthenticated, EnforcesManagerPermission]
     pagination_class = StaffRecipePagination
     parser_classes = [MultiPartParser, FormParser, JSONParser]
 
@@ -410,7 +434,9 @@ class UserFavoriteStaffRecipeAPIView(APIView):
         return Response({"detail": message, "is_favorite": favorite.is_favorite}, status=status.HTTP_200_OK)
 
 class CustomMealView(APIView):
-    permission_classes = [IsAuthenticated, IsClientUser]
+    permission_app = 'nutrition'
+    permission_resource = 'meals'
+    permission_classes = [IsAuthenticated, IsClientOrPermittedManager]
 
     def get(self, request):
         meals = CustomMeal.objects.filter(user=request.user).prefetch_related('items')
@@ -468,8 +494,11 @@ class CustomMealView(APIView):
             return Response(CustomMealSerializer(meal).data, status=status.HTTP_200_OK)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
     
-    def delete(self, request):
-        meal_id = request.query_params.get("meal_id")
+    def patch(self, request, meal_id=None):
+        return self.put(request, meal_id)
+
+    def delete(self, request, meal_id=None):
+        meal_id = meal_id or request.query_params.get("meal_id")
         item_id = request.query_params.get("item_id")
 
         if not meal_id:
@@ -491,7 +520,9 @@ class CustomMealView(APIView):
             return Response({"detail": "Meal deleted successfully"}, status=status.HTTP_200_OK)
 
 class CustomFoodApiView(APIView):
-    permission_classes = [IsAuthenticated, IsClientUser]
+    permission_app = 'nutrition'
+    permission_resource = 'food_items'
+    permission_classes = [IsAuthenticated, IsClientOrPermittedManager]
 
     def post(self, request):
         serializer = UserFoodSerializer(
@@ -579,7 +610,9 @@ class CustomFoodApiView(APIView):
         )
 
 class GetAllFoodApiView(APIView):
-    permission_classes = [AllowAny]
+    permission_app = 'nutrition'
+    permission_resource = 'food_items'
+    permission_classes = [AllowAny, EnforcesManagerPermission]
     pagination_class = CustomPagination
 
     def get(self, request):
@@ -1015,7 +1048,9 @@ class LoggedMealDatesAPIView(APIView):
 
 
 class StaffRecipeItemUpdateAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_app = 'nutrition'
+    permission_resource = 'recipes'
+    permission_classes = [IsAuthenticated, EnforcesManagerPermission]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def put(self, request, *args, **kwargs):
@@ -1048,7 +1083,9 @@ class StaffRecipeItemUpdateAPIView(APIView):
     
 
 class StaffRecipeUpdateAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_app = 'nutrition'
+    permission_resource = 'recipes'
+    permission_classes = [IsAuthenticated, EnforcesManagerPermission]
 
     def patch(self, request, recipe_id):
         if not is_staff_user(request.user):
@@ -1215,7 +1252,9 @@ class StaffClientFoodLogListView(generics.ListAPIView):
     Optimized for zero N+1 queries.
     """
     serializer_class = ClientFoodLogSerializer
-    permission_classes = [IsStaffUser]
+    permission_app = 'nutrition'
+    permission_resource = 'food_logs'
+    permission_classes = [IsAuthenticated, IsStaffUser, EnforcesManagerPermission]
     
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
     

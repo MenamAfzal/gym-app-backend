@@ -13,6 +13,7 @@ from apps.payments.payout_service import (
     reject_payout,
     request_payout,
 )
+from apps.core.permissions import HasAppPermission
 from apps.payments.serializers import PlatformLedgerSerializer, TenantPayoutSerializer
 from apps.users.models import UserRole
 
@@ -43,7 +44,9 @@ def _resolve_tenant(request):
 
 
 class StripeConnectStatusView(APIView):
-    permission_classes = [IsGymOwnerOrPlatformAdmin]
+    permission_app = 'payments'
+    permission_resource = 'gateways'
+    permission_classes = [permissions.IsAuthenticated, HasAppPermission]
 
     def get(self, request):
         tenant = _resolve_tenant(request)

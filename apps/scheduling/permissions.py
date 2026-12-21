@@ -62,7 +62,11 @@ SCHEDULING_ACTION_MAP = {
     'cancel_event': 'cancel_event',
     'cancel_session': 'cancel_session',
     'check_in': 'check_in',
+    'check_in_underscore': 'check_in',
     'check_out': 'check_out',
+    'check_out_underscore': 'check_out',
+    'no_show': 'edit',
+    'no_show_underscore': 'edit',
     'bulk_assign': 'create',
     'stats': 'view',
     'fill_rate': 'view',
@@ -110,6 +114,20 @@ class IsOwnerOrManager(permissions.BasePermission):
             resolved_action = SCHEDULING_ACTION_MAP.get(action, action or 'view')
             if action == 'cancel' and resource in ('bookings', 'appointments'):
                 resolved_action = 'delete'
+            if app == 'scheduling' and resource == 'sessions' and action in ('update', 'partial_update'):
+                data = request.data if isinstance(getattr(request, 'data', None), dict) else {}
+                is_cancel_flag = data.get('is_cancel')
+                status_val = data.get('status')
+                is_cancelling = (
+                    is_cancel_flag is True
+                    or str(is_cancel_flag).lower() in ('true', '1')
+                    or str(status_val).lower() in ('cancelled', 'canceled')
+                )
+                if is_cancelling:
+                    return (
+                        PermissionService.has_permission(user, 'scheduling', 'sessions', 'cancel_session')
+                        or PermissionService.has_permission(user, 'scheduling', 'sessions', 'delete')
+                    )
             # Allow default read/list/detail GET APIs for gym managers in scheduling & staff_users (staff/clients)
             if request.method in permissions.SAFE_METHODS and (
                 (app == 'scheduling' and resolved_action in ('view', 'roster'))

@@ -4,12 +4,15 @@ from rest_framework.response import Response
 from rest_framework import status, viewsets
 from .models import AssessmentSession
 from .serializers import AssessmentSessionSerializer
+from apps.core.permissions import EnforcesManagerPermission
 from apps.scheduling.permissions import IsGymStaffOrOwner as IsStaffUser, IsClient as IsClientUser
 from apps.users.models import User
 
 
 class AssessmentSessionAPIView(APIView):
-    permission_classes = [IsAuthenticated, IsStaffUser]
+    permission_app = 'client_assessments'
+    permission_resource = 'assessments'
+    permission_classes = [IsAuthenticated, IsStaffUser, EnforcesManagerPermission]
 
     def get(self, request):
         """
@@ -26,9 +29,13 @@ class AssessmentSessionAPIView(APIView):
         """
         Create a new assessment session with sub-assessments.
         """
+        if not isinstance(request.data, dict):
+            return Response({"detail": "Invalid payload."}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data.copy()
-        user = data.get('user')
-        user = User.objects.filter(email=user).first()
+        user_ref = data.get('user')
+        user = User.objects.filter(email=user_ref).first() if user_ref else None
+        if not user:
+            return Response({"user": ["Valid user email is required."]}, status=status.HTTP_400_BAD_REQUEST)
         data['user'] = user.id
         serializer = AssessmentSessionSerializer(data=data, context={'request': request})
         if serializer.is_valid():
@@ -55,7 +62,9 @@ class AssessmentSessionAPIView(APIView):
 
 
 class AssessmentSessionDetailAPIView(APIView):
-    permission_classes = [IsAuthenticated, IsStaffUser]
+    permission_app = 'client_assessments'
+    permission_resource = 'assessments'
+    permission_classes = [IsAuthenticated, IsStaffUser, EnforcesManagerPermission]
 
     def get_object(self, pk):
         try:

@@ -17,7 +17,8 @@ def is_admin_user(user):
     if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
         from apps.users.permission_service import PermissionService
         return (
-            PermissionService.has_permission(user, 'socialnetwork', 'posts', 'moderate')
+            PermissionService.has_permission(user, 'socialnetwork', 'moderation', 'moderate')
+            or PermissionService.has_permission(user, 'socialnetwork', 'posts', 'moderate')
             or PermissionService.has_permission(user, 'socialnetwork', 'posts', 'edit')
             or PermissionService.has_permission(user, 'socialnetwork', 'posts', 'delete')
         )
@@ -107,8 +108,23 @@ class IsOwnerOrAdmin(permissions.BasePermission):
 class IsAdminOrModerator(permissions.BasePermission):
     """
     Permission class allowing access only to users with admin/moderation privileges
-    (Gym Owner, Platform Admin, and staff/superusers).
+    (Gym Owner, Platform Admin, staff/superusers, and authorized Gym Managers).
     """
     def has_permission(self, request, view):
-        return bool(request.user and request.user.is_authenticated and is_admin_user(request.user))
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated:
+            return False
+        if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
+            from apps.users.permission_service import PermissionService
+            if request.method in permissions.SAFE_METHODS:
+                return (
+                    PermissionService.has_permission(user, 'socialnetwork', 'moderation', 'view')
+                    or PermissionService.has_permission(user, 'socialnetwork', 'moderation', 'moderate')
+                    or is_admin_user(user)
+                )
+            return (
+                PermissionService.has_permission(user, 'socialnetwork', 'moderation', 'moderate')
+                or is_admin_user(user)
+            )
+        return bool(is_admin_user(user))
 

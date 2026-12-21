@@ -557,6 +557,8 @@ class UserViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action == 'manager_permissions':
             return [IsGymOwnerOnly()]
+        if self.action == 'create':
+            return [permissions.IsAuthenticated(), CanCreateUserProfile()]
         return super().get_permissions()
 
     @action(detail=True, methods=['get', 'put', 'patch'], url_path='manager-permissions', permission_classes=[IsGymOwnerOnly])
@@ -577,8 +579,24 @@ class UserViewSet(viewsets.ModelViewSet):
             serializer = ManagerPermissionPolicySerializer(policy)
             return Response(serializer.data, status=status.HTTP_200_OK)
 
+        if not isinstance(request.data, dict):
+            return Response(
+                {'detail': 'Invalid payload. Expected a JSON object with "has_full_access" and "permissions".'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         has_full_access = request.data.get('has_full_access', False)
         perms_data = request.data.get('permissions', {})
+        if not isinstance(has_full_access, bool):
+            return Response(
+                {'has_full_access': ['Must be a boolean value.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not isinstance(perms_data, dict):
+            return Response(
+                {'permissions': ['Must be a JSON object mapping app names to resource action lists.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         policy = PermissionService.update_policy(target_user, tenant, perms_data, has_full_access)
         serializer = ManagerPermissionPolicySerializer(policy)
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -1623,13 +1641,37 @@ class StaffRegistrationStatusView(APIView):
         return Response(StaffRegistrationRequestDetailSerializer(record).data, status=status.HTTP_200_OK)
 
 
+class CanCreateUserProfile(permissions.BasePermission):
+    """
+    Enforces ManagerPermissionPolicy for `gym_manager` users on POST /api/v1/users/profiles/
+    before serializer validation runs.
+    """
+    def has_permission(self, request, view):
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated:
+            return False
+        if user.is_superuser or user.is_staff or getattr(user, 'role', None) != UserRole.GYM_MANAGER:
+            return True
+        raw_role = ''
+        if isinstance(request.data, dict):
+            raw_role = str(request.data.get('role') or '').strip().lower()
+        if raw_role == UserRole.CLIENT:
+            return PermissionService.has_permission(user, 'staff_users', 'clients', 'create')
+        if raw_role:
+            return PermissionService.has_permission(user, 'staff_users', 'staff', 'create')
+        return (
+            PermissionService.has_permission(user, 'staff_users', 'clients', 'create')
+            or PermissionService.has_permission(user, 'staff_users', 'staff', 'create')
+        )
+
+
 class StaffRegistrationRequestViewSet(viewsets.ModelViewSet):
     permission_classes = [IsOwnerOrManager]
     parser_classes = [parsers.MultiPartParser, parsers.FormParser, parsers.JSONParser]
     serializer_class = StaffRegistrationRequestDetailSerializer
     http_method_names = ['get', 'post', 'delete', 'head', 'options']
     permission_app = 'staff_users'
-    permission_resource = 'staff'
+    permission_resource = 'staff_requests'
 
     def get_queryset(self):
         user = self.request.user

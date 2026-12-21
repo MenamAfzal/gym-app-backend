@@ -6,6 +6,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 import logging
+from apps.core.permissions import EnforcesManagerPermission
 from apps.core.tenants.models import Tenant
 from .models import (
     TenantSubscription,
@@ -77,7 +78,9 @@ def _apply_date_filters(queryset, start_date=None, end_date=None):
 
 class TenantLedgerViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = PlatformLedgerSerializer
-    permission_classes = [IsAuthenticated]
+    permission_app = 'payments'
+    permission_resource = 'transactions'
+    permission_classes = [IsAuthenticated, EnforcesManagerPermission]
 
     def get_queryset(self):
         user = self.request.user

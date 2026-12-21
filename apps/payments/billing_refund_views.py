@@ -1,10 +1,12 @@
 from collections import OrderedDict
 from decimal import Decimal
 
-from rest_framework import serializers, status, viewsets
+from rest_framework import permissions, serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
+
+from apps.core.permissions import HasAppPermission
 
 from apps.payments.billing_refund_service import (
     approve_billing_refund,
@@ -244,7 +246,9 @@ class TenantBillingRefundRequestCreateView(APIView):
 
 
 class TenantBillingRefundRequestListView(APIView):
-    permission_classes = [IsGymOwnerOrPlatformAdmin]
+    permission_app = 'payments'
+    permission_resource = 'refunds'
+    permission_classes = [permissions.IsAuthenticated, HasAppPermission]
 
     def get(self, request):
         tenant = _resolve_tenant(request)

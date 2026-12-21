@@ -3,6 +3,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.core.permissions import HasAppPermission
 from apps.rewards.models import TenantReferralDiscountConfig
 from apps.rewards.referral_discount_service import ReferralDiscountService
 from apps.scheduling.permissions import IsGymStaffOrOwner, IsOwnerOrManager
@@ -20,7 +21,9 @@ class TenantReferralDiscountConfigSerializer(serializers.ModelSerializer):
 
 
 class ReferralDiscountConfigView(APIView):
-    permission_classes = [IsAuthenticated, IsOwnerOrManager]
+    permission_app = 'rewards'
+    permission_resource = 'referrals'
+    permission_classes = [IsAuthenticated, HasAppPermission]
 
     def get(self, request):
         tenant = getattr(request, 'tenant', None) or getattr(request.user, 'tenant', None)

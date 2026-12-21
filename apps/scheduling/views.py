@@ -2483,7 +2483,15 @@ class WaitlistViewSet(viewsets.ModelViewSet):
 class AppointmentViewSet(viewsets.ModelViewSet):
     queryset = Appointment.all_objects.all()
     serializer_class = AppointmentSerializer
+    permission_app = 'scheduling'
+    permission_resource = 'appointments'
     permission_classes = [IsAuthenticated]
+
+    def get_permissions(self):
+        user = getattr(self.request, 'user', None)
+        if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
+            return [IsOwnerOrManager()]
+        return [IsAuthenticated()]
 
     def list(self, request, *args, **kwargs):
         Appointment.auto_complete_past_appointments()
@@ -3378,8 +3386,16 @@ class ReportsView(APIView):
 class StaffAssignmentViewSet(viewsets.ModelViewSet):
     queryset = StaffClientAssignment.all_objects.all()
     serializer_class = StaffAssignClientSerializer
+    permission_app = 'scheduling'
+    permission_resource = 'staff_assignments'
     permission_classes = [IsAuthenticated]
     pagination_class = StandardResultsSetPagination
+
+    def get_permissions(self):
+        user = getattr(self.request, 'user', None)
+        if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
+            return [IsOwnerOrManager()]
+        return [IsAuthenticated()]
     
     def get_queryset(self):
         user = self.request.user
