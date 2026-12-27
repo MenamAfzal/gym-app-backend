@@ -217,3 +217,68 @@ class MultiLocationBackendPauseTestCase(TestCase):
 
         mgr_detail_restored = self.mgr_api.get(f"/api/v1/scheduling/locations/{self.extra_loc.id}/")
         self.assertEqual(mgr_detail_restored.status_code, status.HTTP_200_OK)
+
+    def test_update_primary_location_via_patch_post_and_set_primary_enforces_single_primary(self):
+        # 1. PATCH extra_loc with is_primary=True -> demotes primary_loc, promotes extra_loc
+        r_patch = self.owner_api.patch(
+            f"/api/v1/scheduling/locations/{self.extra_loc.id}/",
+            {"is_primary": True},
+            format="json",
+        )
+        self.assertEqual(r_patch.status_code, status.HTTP_200_OK, getattr(r_patch, "data", ""))
+        self.assertTrue(r_patch.data["is_primary"])
+        self.primary_loc.refresh_from_db()
+        self.extra_loc.refresh_from_db()
+        self.assertFalse(self.primary_loc.is_primary)
+        self.assertTrue(self.extra_loc.is_primary)
+        self.assertEqual(Location.all_objects.filter(tenant=self.tenant, is_primary=True).count(), 1)
+
+        # 2. Cannot unset is_primary=False on the sole primary location
+        r_unset = self.owner_api.patch(
+            f"/api/v1/scheduling/locations/{self.extra_loc.id}/",
+            {"is_primary": False},
+            format="json",
+        )
+        self.assertEqual(r_unset.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("is_primary", r_unset.data)
+
+        # 3. POST /set-primary/ switches primary back to primary_loc
+        r_set = self.owner_api.post(
+            f"/api/v1/scheduling/locations/{self.primary_loc.id}/set-primary/",
+            format="json",
+        )
+        self.assertEqual(r_set.status_code, status.HTTP_200_OK, getattr(r_set, "data", ""))
+        self.assertTrue(r_set.data["location"]["is_primary"])
+        self.primary_loc.refresh_from_db()
+        self.extra_loc.refresh_from_db()
+        self.assertTrue(self.primary_loc.is_primary)
+        self.assertFalse(self.extra_loc.is_primary)
+
+        # 4. Creating a new location with is_primary=True promotes it and demotes previous primary
+        r_create = self.owner_api.post(
+            "/api/v1/scheduling/locations/",
+            {"name": "Flagship HQ", "address": "999 Flagship Blvd", "is_primary": True},
+            format="json",
+        )
+        self.assertEqual(r_create.status_code, status.HTTP_201_CREATED, getattr(r_create, "data", ""))
+        self.assertTrue(r_create.data["is_primary"])
+        self.assertEqual(Location.all_objects.filter(tenant=self.tenant, is_primary=True).count(), 1)
+        self.primary_loc.refresh_from_db()
+        self.assertFalse(self.primary_loc.is_primary)
+
+        # 5. Even when Multi-Location is expired, Gym Owner can promote a paused location to primary
+        self._expire_multi_location_feature()
+        # Manager cannot promote paused location
+        r_mgr_promote = self.mgr_api.post(f"/api/v1/scheduling/locations/{self.extra_loc.id}/set-primary/")
+        self.assertEqual(r_mgr_promote.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Owner can promote extra_loc to primary -> extra_loc becomes active & unpaused!
+        r_owner_promote = self.owner_api.patch(
+            f"/api/v1/scheduling/locations/{self.extra_loc.id}/",
+            {"is_primary": True},
+            format="json",
+        )
+        self.assertEqual(r_owner_promote.status_code, status.HTTP_200_OK, getattr(r_owner_promote, "data", ""))
+        self.assertTrue(r_owner_promote.data["is_primary"])
+        self.assertFalse(r_owner_promote.data["is_paused"])
+        self.assertEqual(Location.all_objects.filter(tenant=self.tenant, is_primary=True).count(), 1)

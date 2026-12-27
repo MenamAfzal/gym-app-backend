@@ -7,8 +7,16 @@ DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': BASE_DIR / 'db_test.sqlite3',
+        'TEST': {
+            'NAME': BASE_DIR / 'db_test.sqlite3',
+        },
     }
 }
+
+# Fast password hasher for tests (avoids slow PBKDF2 iterations on create_user)
+PASSWORD_HASHERS = [
+    'django.contrib.auth.hashers.MD5PasswordHasher',
+]
 
 # Use in-memory cache for testing (mock Redis)
 CACHES = {

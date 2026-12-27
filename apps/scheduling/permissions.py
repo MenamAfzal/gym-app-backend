@@ -81,6 +81,7 @@ SCHEDULING_ACTION_MAP = {
     'my_enrollments': 'view',
     'set_credits': 'edit',
     'bulk_set_credits': 'edit',
+    'set_primary': 'edit',
 }
 
 

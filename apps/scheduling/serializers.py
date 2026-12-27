@@ -14,19 +14,31 @@ from .models import (
 from apps.users.models import User, UserRole
 
 class LocationSerializer(serializers.ModelSerializer):
-    is_primary = serializers.SerializerMethodField()
+    is_primary = serializers.BooleanField(required=False)
     is_paused = serializers.SerializerMethodField()
     pause_reason = serializers.SerializerMethodField()
 
     class Meta:
         model = Location
         fields = ['id', 'name', 'address', 'timezone', 'phone', 'is_primary', 'is_paused', 'pause_reason', 'created_at']
-        read_only_fields = ['id', 'is_primary', 'is_paused', 'pause_reason', 'created_at']
+        read_only_fields = ['id', 'is_paused', 'pause_reason', 'created_at']
 
-    def get_is_primary(self, obj):
+    def validate_is_primary(self, value):
+        if value is False and self.instance is not None:
+            from .location_entitlement import get_primary_location_id
+            primary_id = get_primary_location_id(self.instance.tenant)
+            if primary_id is not None and str(self.instance.id) == str(primary_id):
+                raise serializers.ValidationError(
+                    "A gym must have one primary location. To change the primary location, set is_primary=true on another location instead."
+                )
+        return value
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
         from .location_entitlement import get_primary_location_id
-        primary_id = get_primary_location_id(obj.tenant)
-        return primary_id is not None and str(obj.id) == str(primary_id)
+        primary_id = get_primary_location_id(instance.tenant)
+        data['is_primary'] = primary_id is not None and str(instance.id) == str(primary_id)
+        return data
 
     def get_is_paused(self, obj):
         from .location_entitlement import is_location_paused

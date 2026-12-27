@@ -194,7 +194,7 @@ class LocationViewSet(viewsets.ModelViewSet):
         user = getattr(self.request, 'user', None)
         if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
             return [IsOwnerOrManager()]
-        if self.action in ['create', 'update', 'partial_update', 'destroy']:
+        if self.action in ['create', 'update', 'partial_update', 'destroy', 'set_primary']:
             return [IsOwnerOrManager()]
         return [IsAuthenticated()]
 
@@ -224,14 +224,32 @@ class LocationViewSet(viewsets.ModelViewSet):
                     qs = qs.filter(id__in=active_ids)
         return qs
 
+    def _is_owner_promoting_to_primary(self):
+        user = getattr(self.request, 'user', None)
+        if not user or not (
+            getattr(user, 'is_superuser', False)
+            or getattr(user, 'role', None) in (UserRole.GYM_OWNER, UserRole.PLATFORM_ADMIN)
+        ):
+            return False
+        if self.action == 'set_primary':
+            return True
+        if self.action in ('update', 'partial_update'):
+            data = getattr(self.request, 'data', None)
+            if isinstance(data, dict):
+                raw = data.get('is_primary')
+                return raw is True or str(raw).strip().lower() in ('true', '1')
+        return False
+
     def get_object(self):
         obj = super().get_object()
-        if self.action in ('retrieve', 'update', 'partial_update', 'destroy'):
-            from .location_entitlement import assert_location_active
-            tenant = getattr(self.request, 'tenant', None) or getattr(obj, 'tenant', None)
-            assert_location_active(obj, user=self.request.user, tenant=tenant)
+        if self.action in ('retrieve', 'update', 'partial_update', 'destroy', 'set_primary'):
+            if not self._is_owner_promoting_to_primary():
+                from .location_entitlement import assert_location_active
+                tenant = getattr(self.request, 'tenant', None) or getattr(obj, 'tenant', None)
+                assert_location_active(obj, user=self.request.user, tenant=tenant)
         return obj
 
+    @transaction.atomic
     def perform_create(self, serializer):
         from rest_framework.exceptions import PermissionDenied
         from .location_entitlement import is_multi_location_restricted
@@ -243,9 +261,51 @@ class LocationViewSet(viewsets.ModelViewSet):
             raise PermissionDenied(
                 "Your current plan only supports 1 location. Please purchase or renew the Multi-Location feature in Billing to add additional locations."
             )
-        location = serializer.save(tenant=tenant, is_primary=(existing_count == 0))
+        wants_primary = existing_count == 0 or bool(serializer.validated_data.get('is_primary', False))
+        if wants_primary and tenant:
+            Location.all_objects.filter(tenant=tenant, is_primary=True).update(is_primary=False)
+        location = serializer.save(tenant=tenant, is_primary=wants_primary)
         if getattr(user, 'role', None) == UserRole.GYM_MANAGER:
             StaffLocation.objects.get_or_create(staff=user, location=location, tenant=tenant)
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        tenant = instance.tenant or getattr(self.request, 'tenant', None) or getattr(self.request.user, 'tenant', None)
+        if serializer.validated_data.get('is_primary') is True and tenant:
+            Location.all_objects.filter(tenant=tenant).exclude(id=instance.id).update(is_primary=False)
+            serializer.save(is_primary=True)
+        else:
+            serializer.save()
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        tenant = instance.tenant
+        was_primary = instance.is_primary
+        loc_id = instance.id
+        instance.delete()
+        if was_primary and tenant:
+            next_primary = Location.all_objects.filter(tenant=tenant).exclude(id=loc_id).order_by('created_at', 'id').first()
+            if next_primary:
+                next_primary.is_primary = True
+                next_primary.save(update_fields=['is_primary', 'updated_at'])
+
+    @action(detail=True, methods=['post'], url_path='set-primary', permission_classes=[IsOwnerOrManager])
+    @transaction.atomic
+    def set_primary(self, request, pk=None):
+        location = self.get_object()
+        tenant = location.tenant or getattr(request, 'tenant', None) or getattr(request.user, 'tenant', None)
+        if tenant:
+            Location.all_objects.filter(tenant=tenant).exclude(id=location.id).update(is_primary=False)
+        location.is_primary = True
+        location.save(update_fields=['is_primary', 'updated_at'])
+        return Response(
+            {
+                "detail": "Primary location updated successfully.",
+                "location": LocationSerializer(location, context={'request': request}).data,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class RoomViewSet(PausedLocationGuardMixin, viewsets.ModelViewSet):
