@@ -305,19 +305,91 @@ class UserStreakSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+def _resolve_wallet_user_name(user):
+    if not user:
+        return ""
+    profile = getattr(user, 'profile', None)
+    if profile:
+        p_first = (getattr(profile, 'first_name', '') or '').strip()
+        p_last = (getattr(profile, 'last_name', '') or '').strip()
+        p_full = f"{p_first} {p_last}".strip()
+        if p_full:
+            return p_full
+        p_nick = (getattr(profile, 'nickname', '') or '').strip()
+        if p_nick:
+            return p_nick
+    u_full = (user.get_full_name() or '').strip()
+    if u_full:
+        return u_full
+    return user.email or ""
+
+
 class RewardWalletSerializer(serializers.ModelSerializer):
     current_tier_name = serializers.ReadOnlyField(source='current_tier.name')
     current_tier_multiplier = serializers.ReadOnlyField(source='current_tier.multiplier')
     user_email = serializers.ReadOnlyField(source='user.email')
+    user_name = serializers.SerializerMethodField()
+    member_name = serializers.SerializerMethodField()
+    badges = serializers.SerializerMethodField()
+    badges_count = serializers.SerializerMethodField()
 
     class Meta:
         model = RewardWallet
         fields = [
-            'id', 'user_email', 'balance', 'lifetime_earned',
-            'lifetime_redeemed', 'current_tier', 'current_tier_name',
-            'current_tier_multiplier', 'updated_at'
+            'id', 'user', 'user_email', 'user_name', 'member_name',
+            'balance', 'lifetime_earned', 'lifetime_redeemed',
+            'current_tier', 'current_tier_name', 'current_tier_multiplier',
+            'badges', 'badges_count', 'updated_at',
         ]
         read_only_fields = [f for f in fields if f != 'balance']
+
+    def get_user_name(self, obj):
+        return _resolve_wallet_user_name(obj.user)
+
+    def get_member_name(self, obj):
+        return _resolve_wallet_user_name(obj.user)
+
+    def _get_user_badges(self, obj):
+        if not obj.user_id:
+            return []
+        prefetched = getattr(obj.user, 'tenant_earned_badges', None)
+        if prefetched is not None:
+            return prefetched
+        return list(
+            UserBadge.all_objects
+            .filter(tenant_id=obj.tenant_id, user_id=obj.user_id)
+            .select_related('badge')
+            .order_by('-earned_at')
+        )
+
+    def get_badges(self, obj):
+        request = self.context.get('request')
+        results = []
+        for ub in self._get_user_badges(obj):
+            badge = ub.badge
+            if not badge:
+                continue
+            image_url = None
+            if badge.image:
+                try:
+                    image_url = request.build_absolute_uri(badge.image.url) if request else badge.image.url
+                except Exception:
+                    image_url = None
+            results.append({
+                'id': str(ub.id),
+                'badge_id': str(badge.id),
+                'name': badge.name,
+                'slug': badge.slug,
+                'description': badge.description,
+                'category': badge.category,
+                'icon_url': badge.icon_url or image_url or '',
+                'image': image_url,
+                'earned_at': ub.earned_at.isoformat() if ub.earned_at else None,
+            })
+        return results
+
+    def get_badges_count(self, obj):
+        return len(self._get_user_badges(obj))
 
 
 class RewardRedemptionSerializer(serializers.ModelSerializer):

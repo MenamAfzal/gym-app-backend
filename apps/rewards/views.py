@@ -481,13 +481,28 @@ class AdminRewardWalletViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin,
     permission_classes = [IsAuthenticated, IsRewardStaffOrAdmin]
     pagination_class = RewardPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    search_fields = ['user__email', 'user__first_name', 'user__last_name', 'current_tier__name']
+    search_fields = [
+        'user__email', 'user__first_name', 'user__last_name',
+        'user__profile__first_name', 'user__profile__last_name', 'user__profile__nickname',
+        'current_tier__name',
+    ]
     ordering_fields = ['balance', 'lifetime_earned', 'lifetime_redeemed', 'created_at', 'updated_at']
     ordering = ['-lifetime_earned']
 
     def get_queryset(self):
+        from django.db.models import Prefetch
         tenant = get_request_tenant(self.request)
-        qs = RewardWallet.all_objects.filter(tenant=tenant).select_related('user', 'current_tier')
+        badge_prefetch = Prefetch(
+            'user__earned_badges',
+            queryset=UserBadge.all_objects.filter(tenant=tenant).select_related('badge').order_by('-earned_at'),
+            to_attr='tenant_earned_badges',
+        )
+        qs = (
+            RewardWallet.all_objects
+            .filter(tenant=tenant)
+            .select_related('user', 'user__profile', 'current_tier')
+            .prefetch_related(badge_prefetch)
+        )
         current_tier_id = self.request.query_params.get('current_tier_id')
         user_id = self.request.query_params.get('user_id')
         if current_tier_id:
@@ -536,7 +551,7 @@ class AdminRewardWalletViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin,
             admin_user=request.user
         )
 
-        return Response(RewardWalletSerializer(wallet).data)
+        return Response(RewardWalletSerializer(wallet, context={'request': request}).data)
 
 
 class AdminRewardTransactionViewSet(viewsets.ReadOnlyModelViewSet):
