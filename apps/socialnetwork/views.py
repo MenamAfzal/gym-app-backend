@@ -1522,7 +1522,7 @@ class MediaViewSet(viewsets.ModelViewSet):
     Media posts viewset for photos and videos.
     """
     parser_classes = (MultiPartParser, FormParser, JSONParser)
-    permission_classes = [HasCommunityPermission]
+    permission_classes = [permissions.IsAuthenticated, HasCommunityPermission]
 
     media_types = {
         'photo': {'model': Photo, 'serializer': PhotoSerializer, 'detail_serializer': PhotoDetailSerializer},
@@ -1872,7 +1872,7 @@ class MediaViewSet(viewsets.ModelViewSet):
 
 # Updated UnifiedFeedAPIView with the desired output format
 class UnifiedFeedAPIView(APIView):
-    permission_classes = [HasCommunityPermission]
+    permission_classes = [permissions.IsAuthenticated, HasCommunityPermission]
 
     # def get(self, request, *args, **kwargs):
     #     user_id = request.query_params.get('user_id')
