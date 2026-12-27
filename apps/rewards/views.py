@@ -562,13 +562,17 @@ class AdminRewardTransactionViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated, IsRewardAdminOrManager]
     pagination_class = RewardPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    search_fields = ['user__email', 'user__first_name', 'user__last_name', 'rule__name', 'action_type', 'event_record__event_type']
+    search_fields = [
+        'user__email', 'user__first_name', 'user__last_name',
+        'user__profile__first_name', 'user__profile__last_name', 'user__profile__nickname',
+        'rule__name', 'action_type', 'event_record__event_type',
+    ]
     ordering_fields = ['created_at', 'action_type', 'result_status', 'rule_version']
     ordering = ['-created_at']
 
     def get_queryset(self):
         tenant = get_request_tenant(self.request)
-        qs = RewardTransaction.all_objects.filter(tenant=tenant).select_related('user', 'rule', 'event_record')
+        qs = RewardTransaction.all_objects.filter(tenant=tenant).select_related('user', 'user__profile', 'rule', 'event_record')
         result_status = self.request.query_params.get('result_status')
         event_type = self.request.query_params.get('event_type')
         action_type = self.request.query_params.get('action_type')

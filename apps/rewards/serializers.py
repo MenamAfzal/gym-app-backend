@@ -437,12 +437,21 @@ class PointsAdjustmentSerializer(serializers.Serializer):
 class RewardTransactionSerializer(serializers.ModelSerializer):
     rule_name = serializers.ReadOnlyField(source='rule.name')
     user_email = serializers.ReadOnlyField(source='user.email')
+    user_name = serializers.SerializerMethodField()
+    member_name = serializers.SerializerMethodField()
 
     class Meta:
         model = RewardTransaction
         fields = [
-            'id', 'user_email', 'rule_name', 'rule_version', 'action_type',
+            'id', 'user', 'user_email', 'user_name', 'member_name',
+            'rule_name', 'rule_version', 'action_type',
             'action_payload', 'result_status', 'result_data', 'milestone_key',
             'created_at'
         ]
         read_only_fields = fields
+
+    def get_user_name(self, obj):
+        return _resolve_wallet_user_name(obj.user)
+
+    def get_member_name(self, obj):
+        return _resolve_wallet_user_name(obj.user)

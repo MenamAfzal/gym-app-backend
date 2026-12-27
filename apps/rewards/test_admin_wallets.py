@@ -1,10 +1,19 @@
 from django.test import TestCase
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
 
 from apps.core.tenants.context import reset_current_tenant, set_current_tenant
 from apps.core.tenants.models import Tenant
-from apps.rewards.models import Badge, RewardWallet, UserBadge
+from apps.rewards.models import (
+    Badge,
+    ProcessedRewardEvent,
+    RewardProgram,
+    RewardRule,
+    RewardTransaction,
+    RewardWallet,
+    UserBadge,
+)
 from apps.users.models import User, UserProfile, UserRole
 
 
@@ -86,3 +95,65 @@ class AdminRewardWalletsListTestCase(TestCase):
         self.assertEqual(bob["member_name"], "Bobby")
         self.assertEqual(bob["badges_count"], 0)
         self.assertEqual(bob["badges"], [])
+
+    def test_admin_transactions_returns_user_name_per_transaction(self):
+        program = RewardProgram.all_objects.filter(tenant=self.tenant).first()
+        rule = RewardRule.all_objects.create(
+            tenant=self.tenant,
+            program=program,
+            name="30-Day Consistency",
+            event_type="CLASS_ATTENDED",
+            conditions={},
+            actions=[{"type": "POINTS", "amount": 50}],
+        )
+        evt_a = ProcessedRewardEvent.all_objects.create(
+            tenant=self.tenant,
+            event_type="CLASS_ATTENDED",
+            idempotency_key="evt-alice-1",
+            user=self.member_a,
+            occurred_at=timezone.now(),
+        )
+        evt_b = ProcessedRewardEvent.all_objects.create(
+            tenant=self.tenant,
+            event_type="CLASS_ATTENDED",
+            idempotency_key="evt-bob-1",
+            user=self.member_b,
+            occurred_at=timezone.now(),
+        )
+        RewardTransaction.all_objects.create(
+            tenant=self.tenant,
+            user=self.member_a,
+            rule=rule,
+            rule_version=1,
+            rule_config_snapshot={},
+            event_record=evt_a,
+            action_type="POINTS",
+            action_payload={"amount": 50},
+            result_status="SUCCESS",
+            result_data={"points": 50},
+        )
+        RewardTransaction.all_objects.create(
+            tenant=self.tenant,
+            user=self.member_b,
+            rule=rule,
+            rule_version=1,
+            rule_config_snapshot={},
+            event_record=evt_b,
+            action_type="POINTS",
+            action_payload={"amount": 25},
+            result_status="SUCCESS",
+            result_data={"points": 25},
+        )
+
+        resp = self.owner_api.get("/api/v1/rewards/admin/transactions/?page=1&page_size=10&ordering=-created_at")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, getattr(resp, "data", ""))
+        results = resp.data["results"]
+        self.assertEqual(len(results), 2)
+
+        by_email = {r["user_email"]: r for r in results}
+        self.assertEqual(by_email["alice@test.com"]["user_name"], "Alice Smith")
+        self.assertEqual(by_email["alice@test.com"]["member_name"], "Alice Smith")
+        self.assertEqual(str(by_email["alice@test.com"]["user"]), str(self.member_a.id))
+        self.assertEqual(by_email["bob@test.com"]["user_name"], "Bobby")
+        self.assertEqual(by_email["bob@test.com"]["member_name"], "Bobby")
+        self.assertEqual(str(by_email["bob@test.com"]["user"]), str(self.member_b.id))
