@@ -1,10 +1,12 @@
+from datetime import datetime, timedelta, timezone as dt_timezone
+
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.core.tenants.context import reset_current_tenant, set_current_tenant
 from apps.core.tenants.models import Tenant
-from apps.scheduling.models import Location
+from apps.scheduling.models import ClassSession, ClassTemplate, Location, Room
 from apps.users.models import User, UserProfile, UserRole
 
 
@@ -94,3 +96,70 @@ class DynamicAvailabilitySlotTestCase(TestCase):
         ).data["availability"]
         self.assertEqual(len(slots_15), 8)
         self.assertEqual(slots_15[0]["duration_min"], 15)
+
+    def test_working_hours_update_and_delete_independent_of_scheduled_class_sessions(self):
+        target_date = (timezone.now() + timedelta(days=3)).date()
+        room = Room.all_objects.create(tenant=self.tenant, location=self.location, name="Studio 1", capacity=10)
+        tpl = ClassTemplate.all_objects.create(
+            tenant=self.tenant, location=self.location, name="Morning Yoga", duration_min=60, default_capacity=10
+        )
+        sess_start = datetime(target_date.year, target_date.month, target_date.day, 10, 0, tzinfo=dt_timezone.utc)
+        sess_end = sess_start + timedelta(hours=1)
+        session = ClassSession.all_objects.create(
+            tenant=self.tenant,
+            template=tpl,
+            room=room,
+            staff=self.trainer,
+            start_at=sess_start,
+            end_at=sess_end,
+            capacity=10,
+            status="scheduled",
+        )
+
+        # Create working hours covering 09:00 - 17:00 on that date
+        create_resp = self.client.post(
+            "/api/v1/scheduling/staff-availability/",
+            {
+                "staff": str(self.trainer.id),
+                "location": str(self.location.id),
+                "weekday_or_date": target_date.isoformat(),
+                "start_time": "09:00:00",
+                "end_time": "17:00:00",
+                "is_blackout": False,
+            },
+            format="json",
+        )
+        self.assertEqual(create_resp.status_code, 201, create_resp.data)
+        avail_id = create_resp.data["id"]
+
+        # 1. Updating working hours so it no longer covers 10:00-11:00 must succeed and keep session intact
+        patch_resp = self.client.patch(
+            f"/api/v1/scheduling/staff-availability/{avail_id}/",
+            {"start_time": "13:00:00", "end_time": "17:00:00"},
+            format="json",
+        )
+        self.assertEqual(patch_resp.status_code, 200, patch_resp.data)
+        session.refresh_from_db()
+        self.assertEqual(session.status, "scheduled")
+
+        # 2. Deleting working hours must succeed and keep session intact
+        del_resp = self.client.delete(f"/api/v1/scheduling/staff-availability/{avail_id}/")
+        self.assertEqual(del_resp.status_code, 204, getattr(del_resp, "data", ""))
+        session.refresh_from_db()
+        self.assertEqual(session.status, "scheduled")
+
+        # 3. Adding a BLACKOUT overlapping the scheduled class session must still be blocked
+        blackout_resp = self.client.post(
+            "/api/v1/scheduling/staff-availability/",
+            {
+                "staff": str(self.trainer.id),
+                "location": str(self.location.id),
+                "weekday_or_date": target_date.isoformat(),
+                "start_time": "09:30:00",
+                "end_time": "11:30:00",
+                "is_blackout": True,
+            },
+            format="json",
+        )
+        self.assertEqual(blackout_resp.status_code, 400, blackout_resp.data)
+        self.assertIn("Cannot add blackout", str(blackout_resp.data))

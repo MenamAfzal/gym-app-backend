@@ -740,76 +740,11 @@ def check_staff_availability_conflict(
                 })
         return
 
-    # Case B: Deleting an existing availability slot (which was non-blackout)
-    # Booked appointments remain independent of working availability; only class-session coverage is checked.
-    if action == 'delete' and current_instance:
-        other_slots_qs = StaffAvailability.all_objects.filter(
-            staff=staff,
-            is_blackout=False,
-        ).exclude(id=current_instance.id)
-        other_slots = [
-            s for s in other_slots_qs
-            if _locations_match(s.location_id, location_id)
-        ]
-
-        for session in class_sessions:
-            sess_start_dt = session.start_at
-            sess_end_dt = session.end_at if session.end_at else (session.start_at + timedelta(hours=1))
-            current_intervals = get_candidate_intervals_for_target_date(
-                current_instance.weekday_or_date, current_instance.start_time, current_instance.end_time, sess_start_dt.date()
-            )
-            if any(_interval_overlaps(sess_start_dt, sess_end_dt, s_dt, e_dt) for s_dt, e_dt in current_intervals):
-                sess_loc_id = session.template.location_id if session.template else None
-                other_intervals = []
-                for s in other_slots:
-                    if _locations_match(s.location_id, sess_loc_id):
-                        other_intervals.extend(
-                            get_candidate_intervals_for_target_date(s.weekday_or_date, s.start_time, s.end_time, sess_start_dt.date())
-                        )
-                if not _intervals_cover_target(other_intervals, sess_start_dt, sess_end_dt):
-                    class_name = session.template.name if session.template else "Class"
-                    time_str = _format_time(session.start_at)
-                    raise DRFValidationError({
-                        "detail": f"Cannot delete availability: You are scheduled to lead '{class_name}' on {time_str}. Please request a substitute or cancel the class session first."
-                    })
-        return
-
-    # Case C: Updating an existing availability slot (modifying times, weekday, etc.)
-    # Booked appointments remain independent of working availability; only class-session coverage is checked.
-    if action == 'update' and current_instance:
-        other_slots_qs = StaffAvailability.all_objects.filter(
-            staff=staff,
-            is_blackout=False,
-        ).exclude(id=current_instance.id)
-        other_slots = [
-            s for s in other_slots_qs
-            if _locations_match(s.location_id, location_id)
-        ]
-
-        for session in class_sessions:
-            sess_start_dt = session.start_at
-            sess_end_dt = session.end_at if session.end_at else (session.start_at + timedelta(hours=1))
-            old_intervals = get_candidate_intervals_for_target_date(
-                current_instance.weekday_or_date, current_instance.start_time, current_instance.end_time, sess_start_dt.date()
-            )
-            if any(_interval_overlaps(sess_start_dt, sess_end_dt, s_dt, e_dt) for s_dt, e_dt in old_intervals):
-                sess_loc_id = session.template.location_id if session.template else None
-                combined_intervals = []
-                if not is_blackout and _locations_match(location_id, sess_loc_id):
-                    combined_intervals.extend(
-                        get_candidate_intervals_for_target_date(weekday_or_date, start_time, end_time, sess_start_dt.date())
-                    )
-                for s in other_slots:
-                    if _locations_match(s.location_id, sess_loc_id):
-                        combined_intervals.extend(
-                            get_candidate_intervals_for_target_date(s.weekday_or_date, s.start_time, s.end_time, sess_start_dt.date())
-                        )
-                if not _intervals_cover_target(combined_intervals, sess_start_dt, sess_end_dt):
-                    class_name = session.template.name if session.template else "Class"
-                    time_str = _format_time(session.start_at)
-                    raise DRFValidationError({
-                        "detail": f"Cannot update availability: You are scheduled to lead '{class_name}' on {time_str}. Please request a substitute or cancel the class session first."
-                    })
+    # Case B & C: Updating or deleting a non-blackout working availability slot.
+    # Both booked appointments and scheduled class sessions remain independent of
+    # staff working hours — editing or deleting working availability is allowed
+    # without cancelling or modifying existing appointments or class sessions.
+    if action in ('delete', 'update') and current_instance:
         return
 
 
