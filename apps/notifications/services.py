@@ -292,11 +292,18 @@ class NotificationService:
             is_active=True,
         ).select_related('template').first()
 
+        from apps.localization.communications import CommunicationLocalizer
+
         if automation:
             template = automation.template
+            tpl_title, tpl_body, _recipient_lang = CommunicationLocalizer.localize_template_pair(
+                template,
+                recipient=recipient,
+                tenant=tenant,
+            )
             title, body = TemplateRenderer.render_pair(
-                template.title_template,
-                template.body_template,
+                tpl_title,
+                tpl_body,
                 event.context_data or {},
             )
             priority        = template.priority
@@ -328,6 +335,12 @@ class NotificationService:
                     notification_type = event.context_data.get('notification_type')
                 if event.context_data.get('priority'):
                     priority = event.context_data.get('priority')
+            title, body, _recipient_lang = CommunicationLocalizer.localize_message_pair(
+                title,
+                body,
+                recipient=recipient,
+                tenant=tenant,
+            )
 
         # Check user notification preference (unless mandatory)
         if not is_mandatory:

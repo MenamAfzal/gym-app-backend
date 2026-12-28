@@ -50,6 +50,13 @@ class Tenant(UUIDMixin, TimestampMixin):
         db_index=True,
         help_text="Primary operating currency for the gym"
     )
+    default_language = models.CharField(
+        max_length=16,
+        blank=True,
+        default='',
+        db_index=True,
+        help_text="Default ISO language code for this gym (e.g., 'en', 'es', 'ar')"
+    )
 
     stripe_customer_id = models.CharField(
         max_length=255, 

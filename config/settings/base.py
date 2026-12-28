@@ -43,6 +43,7 @@ LOCAL_APPS = [
     'apps.retention',
     'apps.crm',
     'apps.ghl',
+    'apps.localization',
 ]
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
@@ -70,6 +71,7 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'apps.core.middleware.tenant_middleware.TenantMiddleware',  # Tenant resolution
+    'apps.localization.middleware.LocalizationMiddleware',  # Language resolution & gettext activation
     'apps.core.middleware.subscription_middleware.SubscriptionEnforcementMiddleware',  # Subscription renewal enforcement
     'apps.core.middleware.logging_middleware.RequestResponseLoggingMiddleware',  # Request/Response Logging
 ]
@@ -81,6 +83,7 @@ from corsheaders.defaults import default_headers
 CORS_ALLOW_HEADERS = list(default_headers) + [
     'x-checkout-token',
     'x-tenant-id',
+    'accept-language',
 ]
 FRONTEND_CHECKOUT_URL = os.environ.get('FRONTEND_CHECKOUT_URL', '')
 _raw_checkout_origins = os.environ.get('CHECKOUT_ALLOWED_ORIGINS', '')
@@ -130,6 +133,28 @@ LANGUAGE_CODE = 'en-us'
 TIME_ZONE = 'UTC'
 USE_I18N = True
 USE_TZ = True
+LOCALE_PATHS = [
+    BASE_DIR / 'locale',
+]
+
+# Multilingual / Localization Infrastructure Configuration
+LOCALIZATION_ENABLED = os.environ.get('LOCALIZATION_ENABLED', 'true').lower() in ('1', 'true', 'yes')
+LOCALIZATION_AUTO_TRANSLATE = os.environ.get('LOCALIZATION_AUTO_TRANSLATE', 'true').lower() in ('1', 'true', 'yes')
+LOCALIZATION_DEFAULT_LANGUAGE = os.environ.get('LOCALIZATION_DEFAULT_LANGUAGE', 'en')
+LOCALIZATION_PROVIDER = os.environ.get('LOCALIZATION_PROVIDER', 'google_cloud_v3')
+LOCALIZATION_CACHE_TTL = int(os.environ.get('LOCALIZATION_CACHE_TTL', '3600'))
+LOCALIZATION_BATCH_SIZE = int(os.environ.get('LOCALIZATION_BATCH_SIZE', '50'))
+LOCALIZATION_MAX_RETRIES = int(os.environ.get('LOCALIZATION_MAX_RETRIES', '5'))
+LOCALIZATION_PROVIDER_TIMEOUT_SECONDS = int(os.environ.get('LOCALIZATION_PROVIDER_TIMEOUT_SECONDS', '15'))
+LOCALIZATION_RATE_LIMIT_PER_MINUTE = int(os.environ.get('LOCALIZATION_RATE_LIMIT_PER_MINUTE', '300'))
+LOCALIZATION_COST_PER_MILLION_CHARS_USD = os.environ.get('LOCALIZATION_COST_PER_MILLION_CHARS_USD', '20.00')
+LOCALIZATION_AUTO_BACKFILL_ON_ACTIVATE = os.environ.get('LOCALIZATION_AUTO_BACKFILL_ON_ACTIVATE', 'true').lower() in ('1', 'true', 'yes')
+
+# Google Cloud Translation Advanced (v3) Configuration
+GOOGLE_CLOUD_PROJECT_ID = os.environ.get('GOOGLE_CLOUD_PROJECT_ID', '')
+GOOGLE_CLOUD_TRANSLATE_LOCATION = os.environ.get('GOOGLE_CLOUD_TRANSLATE_LOCATION', 'global')
+GOOGLE_CLOUD_TRANSLATE_CREDENTIALS_FILE = os.environ.get('GOOGLE_CLOUD_TRANSLATE_CREDENTIALS_FILE', '')
+GOOGLE_CLOUD_TRANSLATE_CREDENTIALS_JSON = os.environ.get('GOOGLE_CLOUD_TRANSLATE_CREDENTIALS_JSON', '')
 
 # Static files (CSS, JavaScript, Images)
 STATIC_URL = 'static/'
@@ -190,6 +215,10 @@ CELERY_BEAT_SCHEDULE = {
     'process-data-retention-hourly': {
         'task': 'core.process_data_retention_reminders_and_deletions',
         'schedule': crontab(minute=15),
+    },
+    'sweep-translation-outbox': {
+        'task': 'localization.sweep_pending_outbox',
+        'schedule': crontab(minute='*/2'),  # Every 2 minutes safety net for transactional outbox
     },
 }
 

@@ -253,6 +253,13 @@ class UserProfile(UUIDMixin, TimestampMixin):
         default=False,
         help_text="Whether scheduling is available for this user/staff across apps"
     )
+    preferred_language = models.CharField(
+        max_length=16,
+        blank=True,
+        default='',
+        db_index=True,
+        help_text="User's preferred ISO language code (e.g., 'en', 'es', 'ar')"
+    )
 
     def __str__(self):
         return f"Profile for {self.user.email}"

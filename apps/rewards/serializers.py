@@ -11,9 +11,10 @@ from apps.rewards.models import (
     RewardCatalogItem, RewardRedemption, RewardTransaction, CatalogItemType
 )
 from apps.scheduling.models import PackageType
+from apps.localization.mixins import LocalizedModelSerializerMixin
 
 
-class RewardProgramSerializer(serializers.ModelSerializer):
+class RewardProgramSerializer(LocalizedModelSerializerMixin, serializers.ModelSerializer):
     rules_count = serializers.IntegerField(read_only=True, default=0)
 
     class Meta:
@@ -37,7 +38,7 @@ class RewardRuleVersionSerializer(serializers.ModelSerializer):
         ]
 
 
-class RewardRuleSerializer(serializers.ModelSerializer):
+class RewardRuleSerializer(LocalizedModelSerializerMixin, serializers.ModelSerializer):
     program = serializers.PrimaryKeyRelatedField(queryset=RewardProgram.all_objects.all())
     program_name = serializers.ReadOnlyField(source='program.name')
     versions = RewardRuleVersionSerializer(many=True, read_only=True)

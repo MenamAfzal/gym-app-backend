@@ -12,8 +12,9 @@ from .models import (
     Event, EventSession, EventEnrollment, TenantBookingSettings, FreeCreditGrant, FreeCreditGrantSubtypeBalance
 )
 from apps.users.models import User, UserRole
+from apps.localization.mixins import LocalizedModelSerializerMixin
 
-class LocationSerializer(serializers.ModelSerializer):
+class LocationSerializer(LocalizedModelSerializerMixin, serializers.ModelSerializer):
     is_primary = serializers.BooleanField(required=False)
     is_paused = serializers.SerializerMethodField()
     pause_reason = serializers.SerializerMethodField()
@@ -53,7 +54,7 @@ class LocationSerializer(serializers.ModelSerializer):
         return get_paused_location_message(user)
 
 
-class RoomSerializer(serializers.ModelSerializer):
+class RoomSerializer(LocalizedModelSerializerMixin, serializers.ModelSerializer):
     location_name = serializers.CharField(source='location.name', read_only=True)
 
     class Meta:
@@ -313,7 +314,7 @@ class StaffAvailabilitySerializer(serializers.ModelSerializer):
         return attrs
 
 
-class ClassTemplateSerializer(serializers.ModelSerializer):
+class ClassTemplateSerializer(LocalizedModelSerializerMixin, serializers.ModelSerializer):
     location = serializers.PrimaryKeyRelatedField(queryset=Location.all_objects.all())
     location_name = serializers.CharField(source='location.name', read_only=True)
     class_subtype = serializers.PrimaryKeyRelatedField(
@@ -772,7 +773,7 @@ class PackageSubtypeBalanceSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
-class PackageTypeSerializer(serializers.ModelSerializer):
+class PackageTypeSerializer(LocalizedModelSerializerMixin, serializers.ModelSerializer):
     location = serializers.PrimaryKeyRelatedField(queryset=Location.all_objects.all())
     location_name = serializers.CharField(source='location.name', read_only=True)
     class_subtype = serializers.PrimaryKeyRelatedField(
