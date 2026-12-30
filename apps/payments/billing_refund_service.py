@@ -36,6 +36,107 @@ def is_payment_within_refund_window(billing_payment, now=None):
     return (now - billing_payment.paid_at) <= timedelta(days=window_days)
 
 
+def _to_plain_dict(obj):
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, 'to_dict_recursive'):
+        try:
+            return obj.to_dict_recursive()
+        except Exception:
+            pass
+    if hasattr(obj, 'to_dict'):
+        try:
+            return obj.to_dict()
+        except Exception:
+            pass
+    return {
+        k: getattr(obj, k, None)
+        for k in ('id', 'payment_intent', 'charge', 'invoice', 'payments', 'payment', 'data', 'status')
+        if hasattr(obj, k)
+    }
+
+
+def _extract_id(value):
+    if not value:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return value.get('id')
+    return getattr(value, 'id', None)
+
+
+def _extract_target_from_invoice_obj(invoice):
+    inv_dict = _to_plain_dict(invoice)
+
+    # 1. Legacy Stripe API (< 2025-03-31.basil): top-level payment_intent / charge
+    pi = _extract_id(inv_dict.get('payment_intent'))
+    if pi:
+        return {'payment_intent': pi}
+    ch = _extract_id(inv_dict.get('charge'))
+    if ch:
+        return {'charge': ch}
+
+    # 2. Stripe API >= 2025-03-31.basil: invoice.payments.data[*].payment.{payment_intent, charge}
+    payments_obj = inv_dict.get('payments')
+    payments_list = []
+    if isinstance(payments_obj, dict):
+        payments_list = payments_obj.get('data') or []
+    elif isinstance(payments_obj, list):
+        payments_list = payments_obj
+    elif payments_obj is not None and hasattr(payments_obj, 'data'):
+        payments_list = getattr(payments_obj, 'data', []) or []
+
+    # Prefer paid InvoicePayment entries first
+    ordered = sorted(
+        [_to_plain_dict(item) for item in payments_list],
+        key=lambda item: 0 if item.get('status') == 'paid' else 1,
+    )
+    for item in ordered:
+        payment_info = _to_plain_dict(item.get('payment'))
+        pi = _extract_id(payment_info.get('payment_intent'))
+        if pi:
+            return {'payment_intent': pi}
+        ch = _extract_id(payment_info.get('charge'))
+        if ch:
+            return {'charge': ch}
+
+    return None
+
+
+def _resolve_target_from_invoice_id(invoice_id, billing_payment):
+    invoice = None
+    try:
+        invoice = stripe.Invoice.retrieve(invoice_id, expand=['payments'])
+    except Exception as first_exc:
+        try:
+            invoice = stripe.Invoice.retrieve(invoice_id)
+        except Exception as exc:
+            raise ValidationError({'detail': f'Could not retrieve Stripe invoice for refund: {exc or first_exc}'})
+
+    target = _extract_target_from_invoice_obj(invoice)
+
+    # Fallback: query InvoicePayment.list directly for Stripe 2025+ accounts
+    if not target and hasattr(stripe, 'InvoicePayment'):
+        try:
+            inv_payments = stripe.InvoicePayment.list(invoice=invoice_id, limit=10)
+            target = _extract_target_from_invoice_obj({'payments': _to_plain_dict(inv_payments)})
+        except Exception as exc:
+            logger.warning('stripe.InvoicePayment.list failed for %s: %s', invoice_id, exc)
+
+    if target:
+        if 'payment_intent' in target:
+            billing_payment.stripe_payment_intent_id = target['payment_intent']
+            billing_payment.save(update_fields=['stripe_payment_intent_id', 'updated_at'])
+        elif 'charge' in target:
+            billing_payment.stripe_charge_id = target['charge']
+            billing_payment.save(update_fields=['stripe_charge_id', 'updated_at'])
+        return target
+    return None
+
+
 def _resolve_stripe_refund_target(billing_payment):
     if not stripe.api_key:
         stripe.api_key = getattr(settings, 'STRIPE_SECRET_KEY', '')
@@ -44,27 +145,17 @@ def _resolve_stripe_refund_target(billing_payment):
     if billing_payment.stripe_charge_id:
         return {'charge': billing_payment.stripe_charge_id}
     if billing_payment.stripe_invoice_id:
-        try:
-            invoice = stripe.Invoice.retrieve(billing_payment.stripe_invoice_id)
-        except Exception as exc:
-            raise ValidationError({'detail': f'Could not retrieve Stripe invoice for refund: {exc}'})
-        pi = getattr(invoice, 'payment_intent', None)
-        ch = getattr(invoice, 'charge', None)
-        if pi:
-            billing_payment.stripe_payment_intent_id = pi
-            billing_payment.save(update_fields=['stripe_payment_intent_id', 'updated_at'])
-            return {'payment_intent': pi}
-        if ch:
-            billing_payment.stripe_charge_id = ch
-            billing_payment.save(update_fields=['stripe_charge_id', 'updated_at'])
-            return {'charge': ch}
+        target = _resolve_target_from_invoice_id(billing_payment.stripe_invoice_id, billing_payment)
+        if target:
+            return target
     if billing_payment.stripe_checkout_session_id:
         try:
             session = stripe.checkout.Session.retrieve(billing_payment.stripe_checkout_session_id)
         except Exception as exc:
             raise ValidationError({'detail': f'Could not retrieve Stripe checkout session for refund: {exc}'})
-        pi = getattr(session, 'payment_intent', None)
-        inv = getattr(session, 'invoice', None)
+        sess_dict = _to_plain_dict(session)
+        pi = _extract_id(sess_dict.get('payment_intent'))
+        inv = _extract_id(sess_dict.get('invoice'))
         if pi:
             billing_payment.stripe_payment_intent_id = pi
             billing_payment.save(update_fields=['stripe_payment_intent_id', 'updated_at'])
@@ -72,20 +163,9 @@ def _resolve_stripe_refund_target(billing_payment):
         if inv:
             billing_payment.stripe_invoice_id = inv
             billing_payment.save(update_fields=['stripe_invoice_id', 'updated_at'])
-            try:
-                invoice = stripe.Invoice.retrieve(inv)
-            except Exception as exc:
-                raise ValidationError({'detail': f'Could not retrieve Stripe invoice for refund: {exc}'})
-            inv_pi = getattr(invoice, 'payment_intent', None)
-            inv_ch = getattr(invoice, 'charge', None)
-            if inv_pi:
-                billing_payment.stripe_payment_intent_id = inv_pi
-                billing_payment.save(update_fields=['stripe_payment_intent_id', 'updated_at'])
-                return {'payment_intent': inv_pi}
-            if inv_ch:
-                billing_payment.stripe_charge_id = inv_ch
-                billing_payment.save(update_fields=['stripe_charge_id', 'updated_at'])
-                return {'charge': inv_ch}
+            target = _resolve_target_from_invoice_id(inv, billing_payment)
+            if target:
+                return target
     raise ValidationError({'detail': 'No Stripe payment intent or charge is linked to this billing payment.'})
 
 

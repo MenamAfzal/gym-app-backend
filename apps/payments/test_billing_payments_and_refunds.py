@@ -271,3 +271,54 @@ class BillingPaymentsAndRefundsTestCase(TestCase):
 
         self.assertEqual(self.client_api.get('/api/v1/payments/billing/payments/').status_code, 403)
         self.assertEqual(self.owner_api.get('/api/v1/payments/admin/billing/refund-requests/').status_code, 403)
+
+    @patch('apps.payments.billing_refund_service.stripe.Invoice.retrieve')
+    @patch('apps.payments.billing_refund_service.stripe.Refund.create')
+    def test_stripe_2025_invoice_payments_refund_target_resolution(self, mock_refund, mock_inv_retrieve):
+        """Stripe API >= 2025-03-31.basil moves payment_intent into invoice.payments.data."""
+        payment = BillingPayment.all_objects.create(
+            tenant=self.tenant,
+            plan_name='Starter Monthly',
+            amount=Decimal('29.00'),
+            currency='usd',
+            status=BillingPayment.StatusChoices.PAID,
+            paid_at=timezone.now(),
+            stripe_invoice_id='in_basil_2025_001',
+            stripe_payment_intent_id=None,
+            stripe_charge_id=None,
+        )
+        mock_inv_retrieve.return_value = {
+            'id': 'in_basil_2025_001',
+            'status': 'paid',
+            'payments': {
+                'data': [
+                    {
+                        'status': 'paid',
+                        'payment': {
+                            'type': 'payment_intent',
+                            'payment_intent': 'pi_basil_2025_999',
+                        },
+                    }
+                ]
+            },
+        }
+        mock_refund.return_value = SimpleNamespace(id='re_basil_001')
+
+        req_resp = self.owner_api.post(
+            f'/api/v1/payments/billing/payments/{payment.id}/refund-request/',
+            {'reason': 'Testing Stripe 2025+ invoice refund'},
+            format='json',
+        )
+        self.assertEqual(req_resp.status_code, 201)
+
+        approve_resp = self.admin_api.post(
+            f'/api/v1/payments/admin/billing/refund-requests/{req_resp.data["id"]}/approve/',
+            {'refund_amount': '10.00'},
+            format='json',
+        )
+        self.assertEqual(approve_resp.status_code, 200)
+        self.assertEqual(approve_resp.data['status'], 'refunded')
+        payment.refresh_from_db()
+        self.assertEqual(payment.stripe_payment_intent_id, 'pi_basil_2025_999')
+        mock_refund.assert_called_once()
+        self.assertEqual(mock_refund.call_args.kwargs['payment_intent'], 'pi_basil_2025_999')
