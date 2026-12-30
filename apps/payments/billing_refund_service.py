@@ -37,12 +37,17 @@ def is_payment_within_refund_window(billing_payment, now=None):
 
 
 def _resolve_stripe_refund_target(billing_payment):
+    if not stripe.api_key:
+        stripe.api_key = getattr(settings, 'STRIPE_SECRET_KEY', '')
     if billing_payment.stripe_payment_intent_id:
         return {'payment_intent': billing_payment.stripe_payment_intent_id}
     if billing_payment.stripe_charge_id:
         return {'charge': billing_payment.stripe_charge_id}
     if billing_payment.stripe_invoice_id:
-        invoice = stripe.Invoice.retrieve(billing_payment.stripe_invoice_id)
+        try:
+            invoice = stripe.Invoice.retrieve(billing_payment.stripe_invoice_id)
+        except Exception as exc:
+            raise ValidationError({'detail': f'Could not retrieve Stripe invoice for refund: {exc}'})
         pi = getattr(invoice, 'payment_intent', None)
         ch = getattr(invoice, 'charge', None)
         if pi:
@@ -54,7 +59,10 @@ def _resolve_stripe_refund_target(billing_payment):
             billing_payment.save(update_fields=['stripe_charge_id', 'updated_at'])
             return {'charge': ch}
     if billing_payment.stripe_checkout_session_id:
-        session = stripe.checkout.Session.retrieve(billing_payment.stripe_checkout_session_id)
+        try:
+            session = stripe.checkout.Session.retrieve(billing_payment.stripe_checkout_session_id)
+        except Exception as exc:
+            raise ValidationError({'detail': f'Could not retrieve Stripe checkout session for refund: {exc}'})
         pi = getattr(session, 'payment_intent', None)
         inv = getattr(session, 'invoice', None)
         if pi:
@@ -64,7 +72,10 @@ def _resolve_stripe_refund_target(billing_payment):
         if inv:
             billing_payment.stripe_invoice_id = inv
             billing_payment.save(update_fields=['stripe_invoice_id', 'updated_at'])
-            invoice = stripe.Invoice.retrieve(inv)
+            try:
+                invoice = stripe.Invoice.retrieve(inv)
+            except Exception as exc:
+                raise ValidationError({'detail': f'Could not retrieve Stripe invoice for refund: {exc}'})
             inv_pi = getattr(invoice, 'payment_intent', None)
             inv_ch = getattr(invoice, 'charge', None)
             if inv_pi:
@@ -179,9 +190,12 @@ def _cancel_active_subscription_if_needed(billing_payment):
 
 
 def approve_billing_refund(refund_request_id, *, admin_user, refund_amount=None, admin_notes=''):
+    if not stripe.api_key:
+        stripe.api_key = getattr(settings, 'STRIPE_SECRET_KEY', '')
+
     with transaction.atomic():
         refund_req = (
-            BillingRefundRequest.all_objects.select_for_update()
+            BillingRefundRequest.all_objects.select_for_update(of=('self',))
             .select_related('tenant', 'billing_payment', 'billing_payment__subscription')
             .filter(id=refund_request_id)
             .first()
@@ -238,7 +252,7 @@ def approve_billing_refund(refund_request_id, *, admin_user, refund_amount=None,
                 'billing_payment_id': str(payment.id),
                 'tenant_id': str(refund_req.tenant_id),
             },
-            idempotency_key=f'billing-refund-{refund_req.id}',
+            idempotency_key=f'billing-refund-{refund_req.id}-{amount_cents}',
         )
     except Exception as exc:
         err_msg = str(exc)
@@ -266,7 +280,7 @@ def approve_billing_refund(refund_request_id, *, admin_user, refund_amount=None,
     now = timezone.now()
     subscription_canceled = False
     with transaction.atomic():
-        payment = BillingPayment.all_objects.select_for_update().select_related('subscription').get(id=payment.id)
+        payment = BillingPayment.all_objects.select_for_update(of=('self',)).select_related('subscription').get(id=payment.id)
         payment.refunded_amount = (
             decimal.Decimal(str(payment.refunded_amount)) + approved_amount
         ).quantize(decimal.Decimal('0.01'))
@@ -315,7 +329,7 @@ def reject_billing_refund(refund_request_id, *, admin_user, rejection_reason):
 
     with transaction.atomic():
         refund_req = (
-            BillingRefundRequest.all_objects.select_for_update()
+            BillingRefundRequest.all_objects.select_for_update(of=('self',))
             .select_related('tenant', 'billing_payment')
             .filter(id=refund_request_id)
             .first()

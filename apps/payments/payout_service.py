@@ -206,7 +206,7 @@ def request_payout(tenant, *, requested_by, notes=''):
 def approve_payout(payout_id, *, admin_user):
     with transaction.atomic():
         payout = (
-            TenantPayout.all_objects.select_for_update()
+            TenantPayout.all_objects.select_for_update(of=('self',))
             .select_related('tenant', 'requested_by')
             .filter(id=payout_id)
             .first()
@@ -294,7 +294,7 @@ def reject_payout(payout_id, *, admin_user, rejection_reason):
 
     with transaction.atomic():
         payout = (
-            TenantPayout.all_objects.select_for_update()
+            TenantPayout.all_objects.select_for_update(of=('self',))
             .select_related('tenant', 'requested_by')
             .filter(id=payout_id)
             .first()
