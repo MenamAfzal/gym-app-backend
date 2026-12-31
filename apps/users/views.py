@@ -258,6 +258,12 @@ class UserViewSet(viewsets.ModelViewSet):
                     Q(profile__primary_location_id__in=manager_loc_ids)
                 ).distinct()
 
+        if getattr(self.request.user, 'role', None) == UserRole.CLIENT and self.action == 'list':
+            if role and role.lower() == UserRole.TRAINER:
+                qs = qs.filter(role=UserRole.TRAINER)
+            else:
+                qs = qs.filter(id=self.request.user.id)
+
         qs = _apply_client_filters(qs, self.request.query_params, tenant=getattr(self.request.user, 'tenant', None))
         return qs
 
@@ -559,6 +565,8 @@ class UserViewSet(viewsets.ModelViewSet):
             return [IsGymOwnerOnly()]
         if self.action == 'create':
             return [permissions.IsAuthenticated(), CanCreateUserProfile()]
+        if self.action in ('retrieve', 'update', 'partial_update', 'destroy'):
+            return [permissions.IsAuthenticated(), CanAccessOrModifyUserProfile()]
         return super().get_permissions()
 
     @action(detail=True, methods=['get', 'put', 'patch'], url_path='manager-permissions', permission_classes=[IsGymOwnerOnly])
@@ -1663,6 +1671,68 @@ class CanCreateUserProfile(permissions.BasePermission):
             PermissionService.has_permission(user, 'staff_users', 'clients', 'create')
             or PermissionService.has_permission(user, 'staff_users', 'staff', 'create')
         )
+
+
+class CanAccessOrModifyUserProfile(permissions.BasePermission):
+    """
+    Enforces strict object-level ownership and RBAC on UserViewSet detail actions
+    (retrieve, update, partial_update, destroy) to prevent cross-user IDOR.
+    """
+    message = 'You do not have permission to access or modify this user profile.'
+
+    def has_object_permission(self, request, view, obj):
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated:
+            return False
+
+        # Platform Super Admins have full access
+        if user.is_superuser or getattr(user, 'role', None) == UserRole.PLATFORM_ADMIN:
+            return True
+
+        # Enforce strict tenant boundary
+        if getattr(user, 'tenant_id', None) != getattr(obj, 'tenant_id', None):
+            return False
+
+        actor_role = getattr(user, 'role', None)
+        target_role = getattr(obj, 'role', None)
+        action = getattr(view, 'action', None)
+        is_self = (obj.id == user.id)
+
+        if action == 'retrieve':
+            if is_self:
+                return True
+            return actor_role in (
+                UserRole.GYM_OWNER,
+                UserRole.GYM_MANAGER,
+                UserRole.TRAINER,
+                UserRole.FRONT_DESK,
+            )
+
+        if action in ('update', 'partial_update'):
+            if is_self:
+                return True
+            if actor_role == UserRole.GYM_OWNER:
+                return target_role != UserRole.PLATFORM_ADMIN
+            if actor_role == UserRole.GYM_MANAGER:
+                if target_role in (UserRole.GYM_OWNER, UserRole.PLATFORM_ADMIN):
+                    return False
+                resource = 'clients' if target_role == UserRole.CLIENT else 'staff'
+                return PermissionService.has_permission(user, 'staff_users', resource, 'edit')
+            return False
+
+        if action == 'destroy':
+            if is_self or target_role == UserRole.PLATFORM_ADMIN:
+                return False
+            if actor_role == UserRole.GYM_OWNER:
+                return True
+            if actor_role == UserRole.GYM_MANAGER:
+                if target_role == UserRole.GYM_OWNER:
+                    return False
+                resource = 'clients' if target_role == UserRole.CLIENT else 'staff'
+                return PermissionService.has_permission(user, 'staff_users', resource, 'delete')
+            return False
+
+        return False
 
 
 class StaffRegistrationRequestViewSet(viewsets.ModelViewSet):
