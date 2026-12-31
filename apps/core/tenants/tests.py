@@ -427,6 +427,41 @@ class GymReferralFlowTestCase(APITestCase):
         self.assertTrue(any(r['referred_tenant_name'] == "Orphan Referred Gym" for r in res.data))
         self.assertTrue(ReferralReward.objects.filter(referred_tenant=orphan_referred).exists())
 
+    def test_platform_referrals_audit_requires_platform_admin(self):
+        """
+        TC-TREF-002: /api/v1/platform/referrals/ must strictly require Platform Super Admin.
+        Gym Owners, Managers, Staff, and Clients must receive 403 Forbidden.
+        """
+        # Gym Owner -> 403 on platform audit endpoint, 200 on tenant billing referrals endpoint
+        self.client.force_authenticate(user=self.la_forza_owner)
+        owner_res = self.client.get(
+            '/api/v1/platform/referrals/',
+            HTTP_X_TENANT_ID=str(self.la_forza.id),
+        )
+        self.assertEqual(owner_res.status_code, 403)
+        self.assertEqual(
+            self.client.get('/api/v1/platform/billing/referrals/', HTTP_X_TENANT_ID=str(self.la_forza.id)).status_code,
+            200,
+        )
+
+        # Client -> 403
+        from apps.users.models import User, UserRole
+        client_user = User.objects.create_user(
+            email='member@laforza.test',
+            password='password123',
+            tenant=self.la_forza,
+            role=UserRole.CLIENT,
+        )
+        self.client.force_authenticate(user=client_user)
+        self.assertEqual(
+            self.client.get('/api/v1/platform/referrals/', HTTP_X_TENANT_ID=str(self.la_forza.id)).status_code,
+            403,
+        )
+
+        # Platform Super Admin -> 200
+        self.client.force_authenticate(user=self.platform_admin)
+        self.assertEqual(self.client.get('/api/v1/platform/referrals/').status_code, 200)
+
 
 
 
